@@ -5,6 +5,8 @@
   "clarityExponent": 20.0,
   "detailSnr": 0.0,
   "fluxPower": 0.0,
+  "rejectionSigma": 3.5,
+  "rejectionFraction": 0.3333333333333333,
   "drizzleScale": 1.0,
   "drizzlePixfrac": 1.0,
   "referenceFrames": 0,

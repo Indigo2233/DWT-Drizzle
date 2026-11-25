@@ -9,6 +9,7 @@
 engine.pipelineManager.buildPipelineForLight();
 
 let dwtOperationIndex = findDwtInsertionIndex();
+let dwtRunConfig;
 let dwtOperationBlock = new BPPOperationBlock( "DWT-Drizzle (Rust)", undefined, true );
 dwtOperationBlock.envForScript = function()
 {
@@ -16,10 +17,11 @@ dwtOperationBlock.envForScript = function()
 };
 dwtOperationBlock._run = function( env, requestInterruption )
 {
-   let cfg = readDwtConfiguration( engine );
    console.noteln( "* DWT-Drizzle Pipeline builder: <raw>" + engine.pipelineBuilderScriptFile + "</raw>" );
    console.flush();
    let dwtDirectory = engine.outputDirectory + "/DWT";
+   let cfg = dwtRunConfig || readDwtConfiguration( engine, false );
+   let excludedFrames = new Set( cfg.excludeFrames.map( dwtPathKey ) );
    let rasterDirectory = dwtDirectory + "/rasters";
    File.createDirectory( rasterDirectory, true );
    File.createDirectory( dwtDirectory + "/runs", true );
@@ -44,7 +46,7 @@ dwtOperationBlock._run = function( env, requestInterruption )
          if ( source == undefined )
             return false;
          let input = frame.fileItem.filePath;
-         if ( cfg.excludeFrames.has( dwtPathKey( input ) ) || cfg.excludeFrames.has( dwtPathKey( source ) ) )
+         if ( excludedFrames.has( dwtPathKey( input ) ) || excludedFrames.has( dwtPathKey( source ) ) )
          {
             console.noteln( "* DWT-Drizzle excluded frame: " + input );
             return false;
@@ -141,7 +143,40 @@ engine.operationQueue.operations.splice( dwtOperationIndex, 0, {
       processLogger: engine.processLogger
    }
 } );
-for ( let i = dwtOperationIndex; i < engine.operationQueue.operations.length; ++i )
+let firstChangedIndex = dwtOperationIndex;
+if ( typeof editDwtSettings == "function" && !engine.automationMode )
+{
+   let settingsOperation = new BPPOperationBlock( "DWT-Drizzle Settings", undefined, true );
+   settingsOperation._run = function( env, requestInterruption )
+   {
+      try
+      {
+         dwtRunConfig = undefined;
+         let cfg = readDwtConfiguration( engine, true );
+         if ( !editDwtSettings( cfg, dwtNumericSettings(), settings => saveDwtProjectSettings( engine, settings ) ) )
+         {
+            this.statusMessage = "DWT-Drizzle settings canceled";
+            requestInterruption();
+            return OperationBlockStatus.CANCELED;
+         }
+         dwtRunConfig = cfg;
+         this.statusMessage = "Project settings saved";
+         return OperationBlockStatus.DONE;
+      }
+      catch ( error )
+      {
+         let message = error.message || String( error );
+         this.statusMessage = message;
+         console.criticalln( "** Error: " + message );
+         env.params.processLogger.addError( message );
+         requestInterruption();
+         return OperationBlockStatus.FAILED;
+      }
+   };
+   engine.operationQueue.operations.unshift( { operation: settingsOperation, params: { processLogger: engine.processLogger } } );
+   firstChangedIndex = 0;
+}
+for ( let i = firstChangedIndex; i < engine.operationQueue.operations.length; ++i )
    engine.operationQueue.operations[ i ].operation.__index__ = i;
 
 function makeDwtRequest( engine, outputDirectory, width, height, config )
@@ -167,8 +202,8 @@ function makeDwtRequest( engine, outputDirectory, width, height, config )
          detail_snr: config.detailSnr,
          flux_power: config.fluxPower,
          sharp_weight: 0.0,
-         rejection_sigma: 3.5,
-         rejection_fraction: 1.0 / 3.0,
+         rejection_sigma: config.rejectionSigma,
+         rejection_fraction: config.rejectionFraction,
          drizzle_scale: config.drizzleScale,
          drizzle_pixfrac: config.drizzlePixfrac,
          allow_missing_xdrz: true,
@@ -271,21 +306,21 @@ function executeDwtGroup( env, requestInterruption, cfg, requestFile, groupDirec
    return true;
 }
 
-function readDwtConfiguration( engine )
+function readDwtConfiguration( engine, strictProject )
 {
    let scriptPath = engine.pipelineBuilderScriptFile;
    let scriptDirectory = File.extractDrive( scriptPath ) + File.extractDirectory( scriptPath );
    let prefix = scriptDirectory.length > 0 ? scriptDirectory + "/" : "";
-   let configFile = prefix + "dwt-backend.json";
-   let projectConfigFile = engine.outputDirectory + "/DWT/dwt-backend.json";
    let config = {
       executable: prefix + "bin/dwt-backend.exe",
       requestFile: "",
       useXdrzSeeds: false,
-      excludeFrames: new Set(),
+      excludeFrames: [],
       clarityExponent: 20.0,
       detailSnr: 0.0,
       fluxPower: 0.0,
+      rejectionSigma: 3.5,
+      rejectionFraction: 1.0 / 3.0,
       drizzleScale: 1.0,
       drizzlePixfrac: 1.0,
       rFieldMode: "max",
@@ -293,55 +328,79 @@ function readDwtConfiguration( engine )
       rFieldContrast: 3.0,
       referenceFrames: 0
    };
-   if ( File.exists( configFile ) )
-   {
-      applyDwtConfiguration( config, configFile );
-   }
-   if ( File.exists( projectConfigFile ) )
-   {
-      applyDwtConfiguration( config, projectConfigFile );
-   }
+   applyDwtConfiguration( config, readDwtConfigObject( prefix + "dwt-backend.json", false ) );
+   applyDwtConfiguration( config, readDwtConfigObject( engine.outputDirectory + "/DWT/dwt-backend.json", strictProject ) );
    return config;
 }
 
-function applyDwtConfiguration( config, configFile )
+function saveDwtProjectSettings( engine, settings )
 {
+   let directory = engine.outputDirectory + "/DWT";
+   let path = directory + "/dwt-backend.json";
+   let project = readDwtConfigObject( path, true );
+   if ( !File.directoryExists( directory ) )
+      File.createDirectory( directory, true );
+   for ( let key of Object.keys( settings ) )
+      project[ key ] = settings[ key ];
+   WBPPUtils.writeTextFileAtomically( path, JSON.stringify( project, null, 2 ) + "\n" );
+}
+
+function readDwtConfigObject( configFile, strict )
+{
+   if ( !File.exists( configFile ) )
+      return {};
    try
    {
-      let parsed = JSON.parse( File.readTextFile( configFile ) );
-      if ( parsed.executable )
-         config.executable = parsed.executable;
-      if ( parsed.requestFile )
-         config.requestFile = parsed.requestFile;
-      if ( typeof parsed.useXdrzSeeds == "boolean" )
-         config.useXdrzSeeds = parsed.useXdrzSeeds;
-      if ( Array.isArray( parsed.excludeFrames ) )
-         config.excludeFrames = new Set( parsed.excludeFrames
-            .filter( path => typeof path == "string" && path.trim().length > 0 )
-            .map( dwtPathKey ) );
-      if ( typeof parsed.clarityExponent == "number" && isFinite( parsed.clarityExponent ) && parsed.clarityExponent >= 0 )
-         config.clarityExponent = parsed.clarityExponent;
-      if ( typeof parsed.detailSnr == "number" && isFinite( parsed.detailSnr ) )
-         config.detailSnr = parsed.detailSnr;
-      if ( typeof parsed.fluxPower == "number" && isFinite( parsed.fluxPower ) )
-         config.fluxPower = parsed.fluxPower;
-      if ( typeof parsed.drizzleScale == "number" && isFinite( parsed.drizzleScale ) && parsed.drizzleScale > 0 )
-         config.drizzleScale = parsed.drizzleScale;
-      if ( typeof parsed.drizzlePixfrac == "number" && parsed.drizzlePixfrac > 0 && parsed.drizzlePixfrac <= 1 )
-         config.drizzlePixfrac = parsed.drizzlePixfrac;
-      if ( [ "max", "band", "ctn" ].indexOf( parsed.rFieldMode ) >= 0 )
-         config.rFieldMode = parsed.rFieldMode;
-      if ( typeof parsed.rFieldWindow == "number" && isFinite( parsed.rFieldWindow ) && parsed.rFieldWindow >= 0 )
-         config.rFieldWindow = parsed.rFieldWindow;
-      if ( typeof parsed.rFieldContrast == "number" && isFinite( parsed.rFieldContrast ) && parsed.rFieldContrast > 0.8 )
-         config.rFieldContrast = parsed.rFieldContrast;
-      if ( Number.isInteger( parsed.referenceFrames ) && parsed.referenceFrames >= 0 && parsed.referenceFrames <= 64 )
-         config.referenceFrames = parsed.referenceFrames;
+      let parsed = JSON.parse( File.readTextFile( configFile ).replace( /^\uFEFF/, "" ) );
+      if ( parsed === null || typeof parsed != "object" || Array.isArray( parsed ) )
+         throw new Error( "Expected a JSON object" );
+      return parsed;
    }
    catch ( error )
    {
-      console.warningln( "** Warning: invalid DWT configuration: " + error.message );
+      let message = "Invalid DWT configuration in " + configFile + " (" + ( error.message || String( error ) ) + ")";
+      if ( strict )
+         throw new Error( message );
+      console.warningln( "** Warning: " + message );
+      return {};
    }
+}
+
+function applyDwtConfiguration( config, parsed )
+{
+   if ( parsed.executable )
+      config.executable = parsed.executable;
+   if ( parsed.requestFile )
+      config.requestFile = parsed.requestFile;
+   if ( typeof parsed.useXdrzSeeds == "boolean" )
+      config.useXdrzSeeds = parsed.useXdrzSeeds;
+   if ( Array.isArray( parsed.excludeFrames ) )
+      config.excludeFrames = parsed.excludeFrames.filter( path => typeof path == "string" && path.trim().length > 0 );
+   if ( [ "max", "band", "ctn" ].indexOf( parsed.rFieldMode ) >= 0 )
+      config.rFieldMode = parsed.rFieldMode;
+   for ( let field of dwtNumericSettings() )
+   {
+      let value = parsed[ field.key ];
+      if ( Number.isFinite( value ) && field.valid( value ) )
+         config[ field.key ] = value;
+   }
+}
+
+function dwtNumericSettings()
+{
+   return [
+      { key: "clarityExponent", label: "Clarity A", valid: v => v >= 0, hint: "Enter 0 or greater." },
+      { key: "drizzleScale", label: "Drizzle scale", valid: v => v > 0, hint: "Enter a value greater than 0." },
+      { key: "drizzlePixfrac", label: "Drizzle pixfrac", valid: v => v > 0 && v <= 1, hint: "Enter a value greater than 0 and at most 1." },
+      { key: "referenceFrames", label: "Reference frames", valid: v => Number.isInteger( v ) && v >= 0 && v <= 64,
+         hint: "Enter a whole number from 0 to 64. Zero uses up to eight frames." },
+      { key: "rejectionSigma", label: "Rejection sigma", valid: v => v >= 0, hint: "Enter 0 or greater. Zero disables rejection." },
+      { key: "rejectionFraction", label: "Max rejected fraction", valid: v => v >= 0 && v <= 1, hint: "Enter a fraction from 0 to 1." },
+      { key: "detailSnr", label: "Detail SNR exponent", valid: v => true, hint: "Enter a number." },
+      { key: "fluxPower", label: "Flux exponent", valid: v => true, hint: "Enter a number." },
+      { key: "rFieldWindow", label: "R field window", valid: v => v >= 0, hint: "Enter 0 or greater. Zero selects an automatic window." },
+      { key: "rFieldContrast", label: "R field contrast", valid: v => v > 0.8, hint: "Enter a value greater than 0.8." }
+   ];
 }
 
 function sanitizeDwtName( value )

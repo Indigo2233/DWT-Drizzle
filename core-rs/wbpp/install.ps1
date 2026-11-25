@@ -10,6 +10,7 @@ $destination = Join-Path (Resolve-Path $PixInsightScripts).Path "DWT-Drizzle"
 
 New-Item -ItemType Directory -Path $destination -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $source "pipeline-builder.js") -Destination $destination -Force
+Copy-Item -LiteralPath (Join-Path $source "pipeline-builder-ui.js") -Destination $destination -Force
 Copy-Item -LiteralPath (Join-Path $source "event-script.js") -Destination $destination -Force
 Copy-Item -LiteralPath (Join-Path $source "README.md") -Destination $destination -Force
 
@@ -43,5 +44,6 @@ if (!(Test-Path -LiteralPath $configPath))
 }
 
 Write-Output "Installed DWT-Drizzle WBPP scripts in $destination"
-Write-Output "Pipeline builder: $(Join-Path $destination 'pipeline-builder.js')"
-Write-Output "Event script:     $(Join-Path $destination 'event-script.js')"
+Write-Output "Interactive Pipeline Builder: $(Join-Path $destination 'pipeline-builder-ui.js')"
+Write-Output "Unattended Pipeline Builder:  $(Join-Path $destination 'pipeline-builder.js')"
+Write-Output "Event script:                 $(Join-Path $destination 'event-script.js')"

@@ -37,11 +37,20 @@ script directory:
 core-rs/wbpp/install.ps1 -PixInsightScripts "C:/Program Files/PixInsight/src/scripts"
 ```
 
-Then select `DWT-Drizzle/pipeline-builder.js` in:
+Select `DWT-Drizzle/pipeline-builder-ui.js` in WBPP.
 
 ```text
 WBPP > Pipeline > Pipeline scripting > Pipeline builder
 ```
+
+Click **Run**. The **DWT-Drizzle (Rust) Settings** dialog opens once before the
+first WBPP processing step. Use **Add files...** to select original or calibrated
+frames to exclude from the Rust run. **Save and continue** applies the settings to all DWT groups in this run
+and saves them in `<WBPP output>/DWT/dwt-backend.json` for the next run.
+**Cancel run** stops the pipeline and leaves the saved settings intact.
+
+`DWT-Drizzle/pipeline-builder.js` runs with the saved settings. WBPP automation
+mode also uses the saved settings when the interactive builder is selected.
 
 The Pipeline operation list and execution monitor show `DWT-Drizzle (Rust)`.
 The Process Console logs the builder script path when the operation starts.
@@ -61,6 +70,8 @@ then applies an optional project override at
 | `clarityExponent` | `20.0` | PWS clarity parameter A. Lower values reduce the influence of frame FWHM on detail weights. |
 | `excludeFrames` | `[]` | Full paths to original or calibrated frames to omit from this Rust run. Matching occurs before raster export. |
 | `referenceFrames` | `0` | Number of sharp registered frames used for the median reference. Zero uses up to eight. |
+| `rejectionSigma` | `3.5` | Rejection threshold multiplier. Zero disables rejection. |
+| `rejectionFraction` | `1/3` | Maximum rejected fraction at a pixel. If more samples are flagged, the stack keeps all samples at that pixel. |
 | `rFieldMode` | `"max"` | Local peak envelope. `"band"` weights band-pass structures. `"ctn"` uses contrast relative to noise. |
 | `rFieldWindow` | `0.0` | Band-pass window in output pixels. Zero sizes the window from the reference FWHM. |
 | `rFieldContrast` | `3.0` | Signal-to-noise level for full detail weight in `"ctn"` mode. |
