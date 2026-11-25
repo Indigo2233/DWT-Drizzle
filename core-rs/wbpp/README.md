@@ -74,6 +74,7 @@ WBPP provides the input files, output directory, filter groups, and debayering.
 | `frameLimit` | `0` | Use the first N active frames in each WBPP group. Zero uses all. |
 | `fwhmMax` | `0` | FWHM limit in input pixels. Positive values reject frames above the limit or without a valid measurement. |
 | `autoRejectFrames` | `true` | Reject isolated low-throughput frames after registration and before reference construction. |
+| `fieldCorrection` | `true` | Refine registration with a bounded quadratic correction when held-out stars confirm lower residuals. |
 | `excludeFrames` | `[]` | Legacy JSON setting for paths to omit before raster export. |
 | `referenceFrames` | `0` | Number of sharp registered frames used for the median reference. Zero uses up to eight. |
 | `rejectionSigma` | `3.5` | Rejection threshold multiplier. Zero disables rejection. |
@@ -127,6 +128,12 @@ chosen reference frame's coordinates. It refines the initial transforms with
 stars from the calibrated frames. Invalid files produce a warning and the
 affected frames use Rust self-registration.
 
+Field correction uses unsaturated guide-star centroids across the image. A
+robust fit is checked on stars held out from its training set. Both the sharp
+reference and final Drizzle stack apply the accepted per-frame corrections as
+continuous displacements of drop centers. The Process Console reports the
+corrected-frame count and validation residuals.
+
 ## Current behavior
 
 The WBPP pipeline-builder currently:
@@ -144,8 +151,8 @@ The WBPP pipeline-builder currently:
    `<WBPP output>/DWT/runs/<group>/master_dwt_<group>.xisf`.
 
 Current support covers regular single-channel groups and separate debayered
-channels. Raw CFA Drizzle, wgpu, and radial distortion are open implementation
-areas. The Rust result JSON records the
+channels. Raw CFA Drizzle, wgpu, and parity with the Python radial distortion
+model are open implementation areas. The Rust result JSON records the
 registered-frame count, fallback counts, and the number of sharp reference frames.
 Calibrated frames remain in memory. The backend checks available RAM before
 loading a group and again before allocating the Drizzle canvas. Reduce the

@@ -14,6 +14,7 @@
   "frameLimit": 0,
   "fwhmMax": 0.0,
   "autoRejectFrames": true,
+  "fieldCorrection": true,
   "stackWorkers": 0,
   "drizzleEnabled": true,
   "drizzleScale": 1.0,

@@ -10,7 +10,9 @@ use crate::geometry::SimilarityTransform;
 use crate::pws::select_median;
 
 mod catalogs;
+mod field;
 pub(crate) use catalogs::{register_sequence, verify_transform};
+pub(crate) use field::{FieldCorrection, fit_field_correction, guide_centroid};
 
 /// Signature of one detected star.
 #[derive(Debug, Clone, Copy, PartialEq)]

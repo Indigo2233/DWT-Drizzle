@@ -3,6 +3,7 @@ use crate::error::{BackendError, BackendResult};
 use crate::frame::{Frame, ImageShape};
 use crate::geometry::SimilarityTransform;
 use crate::pws::{PwsWeights, validate_frame_set};
+use crate::register::FieldCorrection;
 
 mod rejection;
 pub(crate) use rejection::{MAX_STACK_WORKERS, stack_winsorized};
@@ -112,6 +113,30 @@ pub fn plan_similarity_canvas(
         offset_x: plan.offset_x,
         offset_y: plan.offset_y,
     })
+}
+
+pub(crate) fn pad_canvas_for_field(
+    mut plan: SimilarityCanvasPlan,
+    corrections: &[Option<FieldCorrection>],
+) -> BackendResult<SimilarityCanvasPlan> {
+    let [dx, dy] = corrections
+        .iter()
+        .flatten()
+        .fold([0.0_f64; 2], |[x, y], field| {
+            let [bx, by] = field.bounds();
+            [x.max(bx), y.max(by)]
+        });
+    let x = (dx * plan.output_scale).ceil() as usize;
+    let y = (dy * plan.output_scale).ceil() as usize;
+    let pad = |size: usize, side: usize| {
+        size.checked_add(side.saturating_mul(2))
+            .ok_or_else(|| BackendError::Message("field-corrected canvas is too large".into()))
+    };
+    plan.width = pad(plan.width, x)?;
+    plan.height = pad(plan.height, y)?;
+    plan.offset_x += x as f64;
+    plan.offset_y += y as f64;
+    Ok(plan)
 }
 
 /// Result of a drizzle accumulation.
@@ -253,7 +278,7 @@ impl DrizzleAccumulator {
 
         self.frame_numerator.fill(0.0);
         self.frame_denominator.fill(0.0);
-        let projector = DropProjector::new(self.plan, self.config, transform)?;
+        let projector = DropProjector::new(self.plan, self.config, transform, None)?;
         projector.scatter(
             frame,
             OutputTile {
@@ -319,6 +344,9 @@ struct DropProjector {
     inverse: SimilarityTransform,
     half_drop: f64,
     inverse_area: f64,
+    correction: Option<FieldCorrection>,
+    output_scale: f64,
+    correction_bounds: [f64; 2],
 }
 
 impl DropProjector {
@@ -326,6 +354,7 @@ impl DropProjector {
         plan: SimilarityCanvasPlan,
         config: DrizzleConfig,
         transform: SimilarityTransform,
+        correction: Option<FieldCorrection>,
     ) -> BackendResult<Self> {
         let mapping = crate::geometry::output_transform(
             transform,
@@ -352,6 +381,11 @@ impl DropProjector {
             inverse,
             half_drop: drop_extent * 0.5,
             inverse_area: 1.0 / drop_extent.powi(2),
+            correction,
+            output_scale: plan.output_scale,
+            correction_bounds: correction.map_or([0.0; 2], |field| {
+                field.bounds().map(|d| d * plan.output_scale)
+            }),
         })
     }
 
@@ -366,13 +400,42 @@ impl DropProjector {
         let mut x_max = f64::NEG_INFINITY;
         let mut y_min = f64::INFINITY;
         let mut y_max = f64::NEG_INFINITY;
+        let (mut shift, mut padding) = ([0.0; 2], [self.half_drop; 2]);
+        if let Some(field) = self.correction {
+            let half_x = 0.5 * tile.width as f64;
+            let half_y = 0.5 * tile.height as f64;
+            let (cx, cy) = self
+                .inverse
+                .apply(tile.x as f64 + half_x, tile.y as f64 + half_y);
+            let (sin, cos) = self.inverse.theta.sin_cos();
+            let pad_x = half_x + self.half_drop + self.correction_bounds[0];
+            let pad_y = half_y + self.half_drop + self.correction_bounds[1];
+            let rx = self.inverse.scale * (cos.abs() * pad_x + sin.abs() * pad_y);
+            let ry = self.inverse.scale * (sin.abs() * pad_x + cos.abs() * pad_y);
+            let (left, right) = ((cx - rx).max(0.0), (cx + rx).min(frame.width() as f64));
+            let (top, bottom) = ((cy - ry).max(0.0), (cy + ry).min(frame.height() as f64));
+            if left > right || top > bottom {
+                return;
+            }
+            // Bound variation from the correction at the center of the conservative
+            // source footprint. This avoids scanning the full displacement margin
+            // for every tile while keeping all pixels whose drops can reach it.
+            shift = field
+                .output_row(top.midpoint(bottom), self.output_scale)
+                .at(left.midpoint(right));
+            padding = field.slope_bounds().map(|[dx, dy]| {
+                self.half_drop
+                    + self.output_scale * (dx * (right - left) + dy * (bottom - top)) * 0.5
+                    + 1.0e-9
+            });
+        }
         for x in [
-            tile.x as f64 - self.half_drop,
-            (tile.x + tile.width) as f64 + self.half_drop,
+            tile.x as f64 - padding[0] - shift[0],
+            (tile.x + tile.width) as f64 + padding[0] - shift[0],
         ] {
             for y in [
-                tile.y as f64 - self.half_drop,
-                (tile.y + tile.height) as f64 + self.half_drop,
+                tile.y as f64 - padding[1] - shift[1],
+                (tile.y + tile.height) as f64 + padding[1] - shift[1],
             ] {
                 let (source_x, source_y) = self.inverse.apply(x, y);
                 x_min = x_min.min(source_x);
@@ -391,13 +454,21 @@ impl DropProjector {
         let offset_x = self.mapping.tx - tile.x as f64 + (a - b) * 0.5;
         let offset_y = self.mapping.ty - tile.y as f64 + (a + b) * 0.5;
         for y in source_y {
+            let correction = self
+                .correction
+                .map(|field| field.output_row(y as f64 + 0.5, self.output_scale));
             for x in source_x.clone() {
                 let value = f64::from(frame.pixels()[y * frame.width() + x]);
                 if !value.is_finite() {
                     continue;
                 }
-                let center_x = a * x as f64 - b * y as f64 + offset_x;
-                let center_y = b * x as f64 + a * y as f64 + offset_y;
+                let mut center_x = a * x as f64 - b * y as f64 + offset_x;
+                let mut center_y = b * x as f64 + a * y as f64 + offset_y;
+                if let Some(row) = correction {
+                    let [dx, dy] = row.at(x as f64 + 0.5);
+                    center_x += dx;
+                    center_y += dy;
+                }
                 let (left, right) = (center_x - self.half_drop, center_x + self.half_drop);
                 let (top, bottom) = (center_y - self.half_drop, center_y + self.half_drop);
                 let x_start = left.floor() as usize;
@@ -424,6 +495,7 @@ impl DropProjector {
 pub(crate) fn stack_sharp_reference(
     frames: &[Frame],
     selected: &[(usize, SimilarityTransform)],
+    corrections: &[Option<FieldCorrection>],
     plan: SimilarityCanvasPlan,
     config: DrizzleConfig,
     mut progress: impl FnMut(usize, usize),
@@ -434,7 +506,13 @@ pub(crate) fn stack_sharp_reference(
     let shape = ImageShape::new(plan.width, plan.height)?;
     let projectors: Vec<_> = selected
         .iter()
-        .map(|&(i, transform)| Ok((&frames[i], DropProjector::new(plan, config, transform)?)))
+        .map(|&(i, transform)| {
+            let field = corrections.get(i).copied().flatten();
+            Ok((
+                &frames[i],
+                DropProjector::new(plan, config, transform, field)?,
+            ))
+        })
         .collect::<BackendResult<_>>()?;
     const SIDE: usize = 64;
     let mut image = vec![f32::NAN; shape.pixel_count()];

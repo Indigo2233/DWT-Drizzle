@@ -12,6 +12,7 @@
       let seeds;
       let drizzle;
       let autoReject;
+      let fieldCorrection;
       let pages = [ "Stack", "PWS", "R field" ];
       for ( let pageIndex = 0; pageIndex < pages.length; ++pageIndex )
       {
@@ -67,7 +68,16 @@
             autoReject.text = "Reject isolated low-throughput frames";
             autoReject.toolTip = "Compare matched stars with neighboring exposures. Requires observation timestamps.";
             autoReject.checked = config.autoRejectFrames;
-            page.sizer.add( autoReject );
+            fieldCorrection = new CheckBox( page );
+            fieldCorrection.text = "Refine field geometry";
+            fieldCorrection.toolTip = "Apply a smooth correction when held-out stars confirm lower registration residuals.";
+            fieldCorrection.checked = config.fieldCorrection;
+            let quality = new HorizontalSizer;
+            quality.spacing = 12;
+            quality.add( autoReject );
+            quality.add( fieldCorrection );
+            quality.addStretch();
+            page.sizer.add( quality );
          }
          page.sizer.addStretch();
          tabs.addPage( page, title );
@@ -101,6 +111,7 @@
          settings.useXdrzSeeds = seeds.checked;
          settings.drizzleEnabled = drizzle.checked;
          settings.autoRejectFrames = autoReject.checked;
+         settings.fieldCorrection = fieldCorrection.checked;
          try
          {
             saveSettings( settings );

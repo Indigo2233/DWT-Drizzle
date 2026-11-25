@@ -6,6 +6,7 @@ use crate::config::RejectionConfig;
 use crate::error::{BackendError, BackendResult};
 use crate::frame::{Frame, ImageShape};
 use crate::pws::{erf_complement, select_median};
+use crate::register::FieldCorrection;
 
 const BLOCK: usize = 64;
 const ANCHOR_FRAMES: usize = 48;
@@ -26,6 +27,7 @@ pub(crate) fn stack_winsorized(
     plan: SimilarityCanvasPlan,
     rejection: RejectionConfig,
     worker_limit: usize,
+    corrections: &[Option<FieldCorrection>],
     mut progress: impl FnMut(usize, usize),
 ) -> BackendResult<DrizzleResult> {
     let SimilarityDrizzleRequest {
@@ -49,7 +51,10 @@ pub(crate) fn stack_winsorized(
         .iter()
         .enumerate()
         .filter_map(|(index, transform)| transform.map(|transform| (index, transform)))
-        .map(|(index, transform)| Ok((index, DropProjector::new(plan, drizzle, transform)?)))
+        .map(|(index, transform)| {
+            let field = corrections.get(index).copied().flatten();
+            Ok((index, DropProjector::new(plan, drizzle, transform, field)?))
+        })
         .collect::<BackendResult<_>>()?;
     if active.is_empty() {
         return Err(BackendError::EmptyFrames);
@@ -414,6 +419,7 @@ mod tests {
             plan,
             RejectionConfig::default(),
             0,
+            &[],
             |done, total| progress.push((done, total)),
         )?;
         assert_eq!(progress.first(), Some(&(0, plan.height)));

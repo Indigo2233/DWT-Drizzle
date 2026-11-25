@@ -19,7 +19,8 @@ use crate::frame::Frame;
 use crate::geometry::SimilarityTransform;
 use crate::pws::{FrameMetrics, estimate_noise, select_median};
 use crate::register::{
-    RegistrationConfig, Star, detect_stars, estimate_fwhm, match_stars, register_sequence,
+    RegistrationConfig, Star, detect_stars, estimate_fwhm, fit_field_correction, guide_centroid,
+    match_stars, register_sequence,
 };
 use crate::rfield::RFieldMode;
 
@@ -163,6 +164,9 @@ pub struct WbppRunResult {
     pub registered_frames: usize,
     pub integrated_frames: usize,
     pub quality_rejected_frames: usize,
+    pub field_corrected_frames: usize,
+    pub field_median_residual_before: Option<f32>,
+    pub field_median_residual_after: Option<f32>,
     #[serde(default)]
     pub xdrz_transforms: usize,
     pub triangle_frames: usize,
@@ -192,6 +196,8 @@ pub struct WbppOptions {
     pub fwhm_max: f32,
     #[serde(default = "default_auto_reject_frames")]
     pub auto_reject_frames: bool,
+    #[serde(default = "default_field_correction")]
+    pub field_correction: bool,
     #[serde(default)]
     pub stack_workers: usize,
     #[serde(default = "default_allow_missing_xdrz")]
@@ -233,6 +239,7 @@ impl Default for WbppOptions {
             registration_stars: default_registration_stars(),
             fwhm_max: 0.0,
             auto_reject_frames: default_auto_reject_frames(),
+            field_correction: default_field_correction(),
             stack_workers: 0,
             allow_missing_xdrz: true,
             env_window_multiplier: default_env_window_multiplier(),
@@ -257,6 +264,10 @@ fn default_registration_stars() -> usize {
 }
 
 fn default_auto_reject_frames() -> bool {
+    true
+}
+
+fn default_field_correction() -> bool {
     true
 }
 
@@ -661,6 +672,30 @@ pub fn run_calibrated_pws_with_progress(
         }
     }
     let registered_count = transforms.iter().flatten().count();
+    let mut corrections = vec![None; frames.len()];
+    if request.options.field_correction {
+        let guide = &catalogs[reference_index];
+        let guide_positions: Vec<_> = guide
+            .iter()
+            .map(|star| guide_centroid(&frames[reference_index], star))
+            .collect();
+        progress("Refining field geometry", 0, frames.len());
+        for (i, correction) in corrections.iter_mut().enumerate() {
+            if i != reference_index {
+                *correction = transforms[i].and_then(|transform| {
+                    fit_field_correction(
+                        &frames[i],
+                        &catalogs[i],
+                        guide,
+                        &guide_positions,
+                        transform,
+                        registration.match_radius,
+                    )
+                });
+            }
+            progress("Refining field geometry", i + 1, frames.len());
+        }
+    }
     let trail_stars = trail_reference_stars(&catalogs[reference_index]);
     let mut image_reference_index = reference_index;
     let mut quality_rejected_frames = 0;
@@ -721,6 +756,7 @@ pub fn run_calibrated_pws_with_progress(
             retain_frames(&mut metrics, &retained);
             retain_frames(&mut measured_fwhm, &retained);
             retain_frames(&mut transforms, &retained);
+            retain_frames(&mut corrections, &retained);
         }
         progress("Checking frame throughput", 1, 1);
     }
@@ -738,6 +774,7 @@ pub fn run_calibrated_pws_with_progress(
     let output_scale = f64::from(request.options.drizzle_scale);
     let output_plan =
         crate::drizzle::plan_similarity_canvas(shape, transforms.as_slice(), output_scale, 1.0)
+            .and_then(|plan| crate::drizzle::pad_canvas_for_field(plan, &corrections))
             .map_err(|error| WbppError::Message(error.to_string()))?;
     let output_shape = crate::frame::ImageShape::new(output_plan.width, output_plan.height)
         .map_err(|error| WbppError::Message(error.to_string()))?;
@@ -767,6 +804,7 @@ pub fn run_calibrated_pws_with_progress(
     let reference_for_r = crate::drizzle::stack_sharp_reference(
         &frames,
         &sharp_frames,
+        &corrections,
         output_plan,
         drizzle,
         |done, total| progress("Building sharp reference (rows)", done, total),
@@ -841,6 +879,7 @@ pub fn run_calibrated_pws_with_progress(
             sky: select_median(&mut sky_samples).unwrap_or(0.0),
         },
         request.options.stack_workers,
+        &corrections,
         |done, total| progress("Drizzle stacking (rows)", done, total),
     )
     .map_err(|error| WbppError::Message(error.to_string()))?;
@@ -896,6 +935,21 @@ pub fn run_calibrated_pws_with_progress(
         registered_frames: registered_count,
         integrated_frames: transforms.iter().flatten().count(),
         quality_rejected_frames,
+        field_corrected_frames: corrections.iter().flatten().count(),
+        field_median_residual_before: select_median(
+            &mut corrections
+                .iter()
+                .flatten()
+                .map(|fit| fit.baseline as f32)
+                .collect::<Vec<_>>(),
+        ),
+        field_median_residual_after: select_median(
+            &mut corrections
+                .iter()
+                .flatten()
+                .map(|fit| fit.corrected as f32)
+                .collect::<Vec<_>>(),
+        ),
         xdrz_transforms: registration_counts.xdrz,
         triangle_frames: registration_counts.triangle,
         chained_frames: registration_counts.chained,

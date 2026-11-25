@@ -214,6 +214,7 @@ function makeDwtRequest( engine, outputDirectory, width, height, config )
          registration_stars: config.registrationStars,
          fwhm_max: config.fwhmMax,
          auto_reject_frames: config.autoRejectFrames,
+         field_correction: config.fieldCorrection,
          stack_workers: config.stackWorkers,
          allow_missing_xdrz: true,
          env_window_multiplier: config.envWindowMultiplier,
@@ -287,6 +288,14 @@ function executeDwtGroup( env, requestInterruption, cfg, requestFile, groupDirec
       + ", rejected by throughput " + ( resultJson.quality_rejected_frames ?? 0 )
       + ", sharp reference " + resultJson.sharp_reference_frames + ")";
    env.params.processLogger.addMessage( frameSummary );
+   if ( resultJson.field_corrected_frames > 0 )
+   {
+      let correctionSummary = "DWT-Drizzle field correction in " + resultJson.field_corrected_frames
+         + " frame(s), median validation residual " + resultJson.field_median_residual_before.toFixed( 2 )
+         + " -> " + resultJson.field_median_residual_after.toFixed( 2 ) + " px";
+      console.noteln( "* " + correctionSummary );
+      env.params.processLogger.addMessage( correctionSummary );
+   }
    for ( let warning of ( resultJson.warnings || [] ) )
    {
       console.warningln( "** Warning: " + warning );
@@ -330,6 +339,7 @@ function readDwtConfiguration( engine, strictProject )
       useXdrzSeeds: false,
       excludeFrames: [],
       autoRejectFrames: true,
+      fieldCorrection: true,
       drizzleEnabled: true,
       rFieldMode: "max"
    };
@@ -397,6 +407,8 @@ function applyDwtConfiguration( config, parsed )
       config.useXdrzSeeds = parsed.useXdrzSeeds;
    if ( typeof parsed.autoRejectFrames == "boolean" )
       config.autoRejectFrames = parsed.autoRejectFrames;
+   if ( typeof parsed.fieldCorrection == "boolean" )
+      config.fieldCorrection = parsed.fieldCorrection;
    if ( typeof parsed.drizzleEnabled == "boolean" )
       config.drizzleEnabled = parsed.drizzleEnabled;
    if ( Array.isArray( parsed.excludeFrames ) )
