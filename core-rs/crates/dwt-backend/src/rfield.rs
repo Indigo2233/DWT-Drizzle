@@ -82,6 +82,70 @@ pub fn build_r_field(reference: &Frame, config: RFieldConfig) -> BackendResult<F
     build_r_field_with_mode(reference, config, RFieldMode::Max, 0.0, 3.0)
 }
 
+/// Builds on the half-resolution grid used by the Python Drizzle pipeline.
+pub(crate) fn build_drizzle_r_field(
+    reference: &Frame,
+    mut config: RFieldConfig,
+    mode: RFieldMode,
+    band_window: f32,
+    contrast: f32,
+) -> BackendResult<Frame> {
+    let (width, height) = (reference.width(), reference.height());
+    if width <= 64 || height <= 64 {
+        return build_r_field_with_mode(reference, config, mode, band_window, contrast);
+    }
+    let sampled = Frame::new(
+        width.div_ceil(2),
+        height.div_ceil(2),
+        reference
+            .pixels()
+            .chunks_exact(width)
+            .step_by(2)
+            .flat_map(|row| row.iter().step_by(2).copied())
+            .collect(),
+    )?;
+    if !sampled.pixels().iter().any(|value| value.is_finite()) {
+        return build_r_field_with_mode(reference, config, mode, band_window, contrast);
+    }
+    config.sigma_psf *= 0.5;
+    let field = build_r_field_with_mode(&sampled, config, mode, band_window, contrast)?;
+    expand_sampled_field(&field, reference)
+}
+
+fn expand_sampled_field(field: &Frame, reference: &Frame) -> BackendResult<Frame> {
+    // scipy.ndimage.zoom(order=1) aligns the endpoints of the original and
+    // doubled grids. With an odd source extent the last output pixel is cropped.
+    let coordinate = |size: usize, index: usize| {
+        let source = index as f64 * (size - 1) as f64 / (2 * size - 1) as f64;
+        let low = source as usize;
+        (low, (low + 1).min(size - 1), source.fract())
+    };
+    let x_positions: Vec<_> = (0..reference.width())
+        .map(|x| coordinate(field.width(), x))
+        .collect();
+    let mut expanded = Vec::with_capacity(reference.shape().pixel_count());
+    let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    for (y, row) in reference
+        .pixels()
+        .chunks_exact(reference.width())
+        .enumerate()
+    {
+        let (top, bottom, dy) = coordinate(field.height(), y);
+        let top = &field.pixels()[top * field.width()..][..field.width()];
+        let bottom = &field.pixels()[bottom * field.width()..][..field.width()];
+        for (&source, &(left, right, dx)) in row.iter().zip(&x_positions) {
+            let upper = lerp(f64::from(top[left]), f64::from(top[right]), dx);
+            let lower = lerp(f64::from(bottom[left]), f64::from(bottom[right]), dx);
+            expanded.push(if source.is_finite() {
+                lerp(upper, lower, dy) as f32
+            } else {
+                0.0
+            });
+        }
+    }
+    Frame::new(reference.width(), reference.height(), expanded)
+}
+
 pub(crate) fn build_r_field_with_mode(
     reference: &Frame,
     config: RFieldConfig,
@@ -337,6 +401,49 @@ mod tests {
                 let actual = field.pixels()[y * 11 + x];
                 assert!(
                     (actual - value).abs() < 5.0e-5,
+                    "{mode:?} at {x},{y}: {actual} != {value}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn sampled_reference() -> BackendResult<Frame> {
+        let pixels = (0..69)
+            .flat_map(|y| {
+                (0..68).map(move |x| {
+                    let background = 0.4 + f64::from((x * 17 + y * 29) % 13) * 0.002;
+                    let star = |dx: i32, dy: i32, scale: f64| {
+                        (-f64::from(dx * dx + dy * dy) / scale).exp()
+                    };
+                    (background
+                        + 0.41 * star(x - 31, y - 29, 5.0)
+                        + 0.12 * star(x - 46, y - 37, 9.0)) as f32
+                })
+            })
+            .collect();
+        Frame::new(68, 69, pixels)
+    }
+
+    #[test]
+    fn sampled_field_matches_python_on_an_odd_extent() -> BackendResult<()> {
+        let reference = sampled_reference()?;
+        let config = RFieldConfig {
+            sigma_psf: 1.6,
+            floor: 0.08,
+            ..RFieldConfig::default()
+        };
+        for (mode, expected) in [
+            (RFieldMode::Max, [0.08587487, 0.67747337, 0.3220492]),
+            (RFieldMode::Band, [0.08, 0.619097, 0.23511066]),
+            (RFieldMode::Ctn, [0.08, 1.0, 0.76886064]),
+        ] {
+            let field = build_drizzle_r_field(&reference, config, mode, 5.0, 3.0)?;
+            assert_eq!(field.shape(), reference.shape());
+            for ((x, y), value) in [(67, 68), (31, 29), (45, 36)].into_iter().zip(expected) {
+                let actual = field.pixel(x, y).unwrap();
+                assert!(
+                    (actual - value).abs() < 5e-5,
                     "{mode:?} at {x},{y}: {actual} != {value}"
                 );
             }

@@ -649,7 +649,7 @@ pub fn run_calibrated_pws_with_progress(
         .map_err(|error| WbppError::Message(error.to_string()))?;
     let sharp_fwhm = estimate_fwhm(&reference_for_r, &sharp_stars)
         .unwrap_or(metrics[reference_index].fwhm * output_scale as f32);
-    let region_field = crate::rfield::build_r_field_with_mode(
+    let region_field = crate::rfield::build_drizzle_r_field(
         &reference_for_r,
         crate::rfield::RFieldConfig {
             sigma_psf: sharp_fwhm / 2.3548,
