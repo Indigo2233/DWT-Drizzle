@@ -1,3 +1,5 @@
+use std::{sync::mpsc, thread};
+
 use super::{DrizzleResult, DropProjector, MIN_FRAME_COVERAGE, OutputTile, SimilarityCanvasPlan};
 use crate::backend::SimilarityDrizzleRequest;
 use crate::config::RejectionConfig;
@@ -7,6 +9,15 @@ use crate::pws::{erf_complement, select_median};
 
 const BLOCK: usize = 64;
 const ANCHOR_FRAMES: usize = 48;
+const MAX_WORKERS: usize = 8;
+
+struct OutputBand<'a> {
+    start_y: usize,
+    image: &'a mut [f32],
+    neff: &'a mut [f32],
+    coverage: &'a mut [f32],
+    frame_count: &'a mut [u32],
+}
 
 /// Projects bounded tiles, rejects outliers on the output grid, and combines the
 /// remaining frame samples with the same drop coverage used for effective depth.
@@ -17,11 +28,10 @@ pub(crate) fn stack_winsorized(
     mut progress: impl FnMut(usize, usize),
 ) -> BackendResult<DrizzleResult> {
     let SimilarityDrizzleRequest {
-        frames,
         transforms,
         region_scores,
-        weights,
         config: drizzle,
+        ..
     } = request;
     drizzle.validate()?;
     rejection.validate()?;
@@ -47,6 +57,106 @@ pub(crate) fn stack_winsorized(
     let mut neff = vec![0.0; pixels];
     let mut coverage = vec![0.0; pixels];
     let mut frame_count = vec![0; pixels];
+
+    let block_rows = plan.height.div_ceil(BLOCK);
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_WORKERS)
+        .min(block_rows);
+    let band_height = (block_rows.div_ceil(workers) * BLOCK).min(plan.height);
+    let band_pixels = band_height * plan.width;
+
+    // Keep band boundaries on the original tile grid and leave each tile's
+    // projection and reduction order intact.
+    let bands = image
+        .chunks_mut(band_pixels)
+        .zip(neff.chunks_mut(band_pixels))
+        .zip(coverage.chunks_mut(band_pixels))
+        .zip(frame_count.chunks_mut(band_pixels))
+        .enumerate()
+        .map(
+            |(index, (((image, neff), coverage), frame_count))| OutputBand {
+                start_y: index * band_height,
+                image,
+                neff,
+                coverage,
+                frame_count,
+            },
+        );
+    let mut completed = 0;
+    progress(0, plan.height);
+    let mut report_rows = |rows| {
+        completed += rows;
+        progress(completed, plan.height);
+    };
+    if workers == 1 {
+        for band in bands {
+            stack_band(
+                request,
+                plan.width,
+                &active,
+                rejection,
+                band,
+                &mut report_rows,
+            )?;
+        }
+    } else {
+        thread::scope(|scope| -> BackendResult<()> {
+            let (sender, receiver) = mpsc::channel();
+            let active = &active;
+            let handles: Vec<_> = bands
+                .map(|band| {
+                    let sender = sender.clone();
+                    scope.spawn(move || {
+                        stack_band(request, plan.width, active, rejection, band, |rows| {
+                            let _ = sender.send(rows);
+                        })
+                    })
+                })
+                .collect();
+            drop(sender);
+            for rows in receiver {
+                report_rows(rows);
+            }
+            for handle in handles {
+                handle.join().unwrap()?;
+            }
+            Ok(())
+        })?;
+    }
+
+    Ok(DrizzleResult {
+        image: Frame::new(plan.width, plan.height, image)?,
+        neff,
+        coverage,
+        frame_count,
+    })
+}
+
+fn stack_band(
+    request: SimilarityDrizzleRequest<'_>,
+    width: usize,
+    active: &[(usize, DropProjector)],
+    rejection: RejectionConfig,
+    band: OutputBand<'_>,
+    mut rows_done: impl FnMut(usize),
+) -> BackendResult<()> {
+    let SimilarityDrizzleRequest {
+        frames,
+        region_scores,
+        weights,
+        ..
+    } = request;
+    let OutputBand {
+        start_y,
+        image,
+        neff,
+        coverage,
+        frame_count,
+    } = band;
+    let height = image.len() / width;
+    let band_start = start_y * width;
+    let region_scores = &region_scores[band_start..band_start + image.len()];
     let reject = rejection.sigma_multiplier > 0.0 && active.len() >= 3;
     let expected =
         active.len() as f32 * erf_complement(rejection.sigma_multiplier / std::f32::consts::SQRT_2);
@@ -57,14 +167,14 @@ pub(crate) fn stack_winsorized(
     let mut samples = vec![vec![Sample::MISSING; active.len()]; BLOCK * BLOCK];
     let mut regions = vec![0.0; BLOCK * BLOCK];
     let mut deviations = Vec::with_capacity(active.len());
-    progress(0, plan.height);
-    for y in (0..plan.height).step_by(BLOCK) {
-        for x in (0..plan.width).step_by(BLOCK) {
+    for y in (0..height).step_by(BLOCK) {
+        let tile_height = BLOCK.min(height - y);
+        for x in (0..width).step_by(BLOCK) {
             let tile = OutputTile {
                 x,
-                y,
-                width: BLOCK.min(plan.width - x),
-                height: BLOCK.min(plan.height - y),
+                y: start_y + y,
+                width: BLOCK.min(width - x),
+                height: tile_height,
             };
             let size = tile.width * tile.height;
             let samples = &mut samples[..size];
@@ -85,8 +195,7 @@ pub(crate) fn stack_winsorized(
                     };
                 }
             }
-            let output_index =
-                |pixel| (y + pixel / tile.width) * plan.width + x + pixel % tile.width;
+            let output_index = |pixel| (y + pixel / tile.width) * width + x + pixel % tile.width;
             for (pixel, region) in regions.iter_mut().enumerate() {
                 *region = region_scores[output_index(pixel)];
             }
@@ -157,15 +266,10 @@ pub(crate) fn stack_winsorized(
                 }
             }
         }
-        progress((y + BLOCK).min(plan.height), plan.height);
+        rows_done(tile_height);
     }
 
-    Ok(DrizzleResult {
-        image: Frame::new(plan.width, plan.height, image)?,
-        neff,
-        coverage,
-        frame_count,
-    })
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -273,11 +377,11 @@ mod tests {
 
     #[test]
     fn winsor_rejects_a_hot_pixel_beyond_the_first_tile() -> BackendResult<()> {
-        let mut frames = vec![Frame::filled(70, 5, 1.0)?; 6];
-        let hot_index = 2 * 70 + 67;
+        let mut frames = vec![Frame::filled(70, 69, 1.0)?; 6];
+        let hot_index = 66 * 70 + 67;
         let mut pixels = frames[0].pixels().to_vec();
         pixels[hot_index] = 50.0;
-        frames[5] = Frame::new(70, 5, pixels)?;
+        frames[5] = Frame::new(70, 69, pixels)?;
         let transforms = [Some(SimilarityTransform::identity()); 6];
         let plan = super::super::plan_similarity_canvas(frames[0].shape(), &transforms, 1.0, 0.0)?;
         let metrics = [FrameMetrics {
@@ -292,6 +396,7 @@ mod tests {
             margin: 0.0,
         };
         let regions = vec![0.0; plan.width * plan.height];
+        let mut progress = Vec::new();
         let combined = stack_winsorized(
             SimilarityDrizzleRequest {
                 frames: &frames,
@@ -302,8 +407,11 @@ mod tests {
             },
             plan,
             RejectionConfig::default(),
-            |_, _| {},
+            |done, total| progress.push((done, total)),
         )?;
+        assert_eq!(progress.first(), Some(&(0, plan.height)));
+        assert_eq!(progress.last(), Some(&(plan.height, plan.height)));
+        assert!(progress.windows(2).all(|pair| pair[0].0 < pair[1].0));
         assert_eq!(combined.image.pixels()[hot_index], 1.0);
         assert_eq!(combined.frame_count[hot_index], 5);
         assert_eq!(combined.neff[hot_index], 5.0);
