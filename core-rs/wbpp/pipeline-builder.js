@@ -22,9 +22,6 @@ dwtOperationBlock._run = function( env, requestInterruption )
    let dwtDirectory = engine.outputDirectory + "/DWT";
    let cfg = dwtRunConfig || readDwtConfiguration( engine, false );
    let excludedFrames = new Set( cfg.excludeFrames.map( dwtPathKey ) );
-   let rasterDirectory = dwtDirectory + "/rasters";
-   File.createDirectory( rasterDirectory, true );
-   File.createDirectory( dwtDirectory + "/runs", true );
 
    let groups = engine.groupsManager.groupsForMode( BPP.GroupingMode.POST ).filter( function( group )
    {
@@ -75,7 +72,7 @@ dwtOperationBlock._run = function( env, requestInterruption )
       console.noteln( "* DWT-Drizzle exporting " + activeFrames.length + " calibrated frames for " + groupName );
       console.flush();
       let groupDirectory = dwtDirectory + "/runs/" + groupName;
-      File.createDirectory( groupDirectory, true );
+      ensureDwtDirectory( groupDirectory );
       let prepareRequest = makeDwtRequest( engine, groupDirectory, width, height, cfg );
       for ( let f = 0; f < activeFrames.length; ++f )
       {
@@ -338,11 +335,25 @@ function saveDwtProjectSettings( engine, settings )
    let directory = engine.outputDirectory + "/DWT";
    let path = directory + "/dwt-backend.json";
    let project = readDwtConfigObject( path, true );
-   if ( !File.directoryExists( directory ) )
-      File.createDirectory( directory, true );
+   ensureDwtDirectory( directory );
    for ( let key of Object.keys( settings ) )
       project[ key ] = settings[ key ];
    WBPPUtils.writeTextFileAtomically( path, JSON.stringify( project, null, 2 ) + "\n" );
+}
+
+function ensureDwtDirectory( path )
+{
+   if ( File.directoryExists( path ) )
+      return;
+   try
+   {
+      File.createDirectory( path, true );
+   }
+   catch ( error )
+   {
+      if ( !File.directoryExists( path ) )
+         throw error;
+   }
 }
 
 function readDwtConfigObject( configFile, strict )
