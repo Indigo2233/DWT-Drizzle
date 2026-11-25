@@ -89,6 +89,7 @@ pub(crate) fn build_drizzle_r_field(
     mode: RFieldMode,
     band_window: f32,
     contrast: f32,
+    blur: f32,
     growth_in_psf: f32,
 ) -> BackendResult<Frame> {
     let (width, height) = (reference.width(), reference.height());
@@ -99,6 +100,7 @@ pub(crate) fn build_drizzle_r_field(
             mode,
             band_window,
             contrast,
+            blur,
             growth_in_psf,
         );
     }
@@ -119,11 +121,20 @@ pub(crate) fn build_drizzle_r_field(
             mode,
             band_window,
             contrast,
+            blur,
             growth_in_psf,
         );
     }
     config.sigma_psf *= 0.5;
-    let field = build_field(&sampled, config, mode, band_window, contrast, growth_in_psf)?;
+    let field = build_field(
+        &sampled,
+        config,
+        mode,
+        band_window,
+        contrast,
+        blur,
+        growth_in_psf,
+    )?;
     expand_sampled_field(&field, reference)
 }
 
@@ -168,7 +179,7 @@ pub(crate) fn build_r_field_with_mode(
     band_window: f32,
     contrast: f32,
 ) -> BackendResult<Frame> {
-    build_field(reference, config, mode, band_window, contrast, 0.0)
+    build_field(reference, config, mode, band_window, contrast, 0.0, 0.0)
 }
 
 fn build_field(
@@ -177,6 +188,7 @@ fn build_field(
     mode: RFieldMode,
     band_window: f32,
     contrast: f32,
+    blur: f32,
     growth_in_psf: f32,
 ) -> BackendResult<Frame> {
     config.validate()?;
@@ -194,6 +206,13 @@ fn build_field(
             }
         })
         .collect();
+    // The Python smoothing branch blurs the positive signal before taking the local peak.
+    let mode = if blur > 0.0 {
+        signal = gaussian_blur(&signal, width, height, f64::from(blur));
+        RFieldMode::Max
+    } else {
+        mode
+    };
     let radius = (config.window_multiplier * config.sigma_psf.max(0.5))
         .round_ties_even()
         .max(1.0) as usize;
@@ -301,7 +320,12 @@ fn grow_support(
     output
 }
 
-fn gaussian_blur(pixels: &[f64], width: usize, height: usize, sigma: f64) -> Vec<f32> {
+fn gaussian_blur<T: Copy + Into<f64>>(
+    pixels: &[T],
+    width: usize,
+    height: usize,
+    sigma: f64,
+) -> Vec<f32> {
     // scipy.ndimage.gaussian_filter uses a four-sigma cutoff and nearest edges.
     let radius = (4.0 * sigma + 0.5) as isize;
     let mut kernel: Vec<_> = (-radius..=radius)
@@ -319,7 +343,7 @@ fn gaussian_blur(pixels: &[f64], width: usize, height: usize, sigma: f64) -> Vec
                 (-radius..=radius)
                     .zip(kernel)
                     .map(|(offset, weight)| {
-                        row[x.saturating_add_signed(offset).min(width - 1)] * weight
+                        row[x.saturating_add_signed(offset).min(width - 1)].into() * weight
                     })
                     .sum::<f64>()
             })
@@ -629,7 +653,7 @@ mod tests {
             (RFieldMode::Band, [0.08, 0.619097, 0.23511066]),
             (RFieldMode::Ctn, [0.08, 1.0, 0.76886064]),
         ] {
-            let field = build_drizzle_r_field(&reference, config, mode, 5.0, 3.0, 0.0)?;
+            let field = build_drizzle_r_field(&reference, config, mode, 5.0, 3.0, 0.0, 0.0)?;
             assert_eq!(field.shape(), reference.shape());
             for ((x, y), value) in [(67, 68), (31, 29), (45, 36)].into_iter().zip(expected) {
                 let actual = field.pixel(x, y).unwrap();
@@ -655,7 +679,7 @@ mod tests {
             (RFieldMode::Band, [0.13678566, 0.6098097, 0.3554415]),
             (RFieldMode::Ctn, [0.9922362, 0.9783836, 0.9455689]),
         ] {
-            let field = build_drizzle_r_field(&reference, config, mode, 5.0, 3.0, 2.07)?;
+            let field = build_drizzle_r_field(&reference, config, mode, 5.0, 3.0, 0.0, 2.07)?;
             for ((x, y), value) in [(67, 68), (31, 29), (45, 36)].into_iter().zip(expected) {
                 let actual = field.pixel(x, y).unwrap();
                 assert!(

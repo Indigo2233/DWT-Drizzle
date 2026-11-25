@@ -180,6 +180,12 @@ pub struct WbppOptions {
     pub rejection_fraction: f32,
     pub drizzle_scale: f32,
     pub drizzle_pixfrac: f32,
+    #[serde(default = "default_registration_stars")]
+    pub registration_stars: usize,
+    #[serde(default)]
+    pub fwhm_max: f32,
+    #[serde(default)]
+    pub stack_workers: usize,
     #[serde(default = "default_allow_missing_xdrz")]
     /// Retained for compatibility with older request files. Geometry sidecars are optional.
     pub allow_missing_xdrz: bool,
@@ -191,6 +197,8 @@ pub struct WbppOptions {
     pub env_power: f32,
     #[serde(default)]
     pub r_floor: f32,
+    #[serde(default)]
+    pub r_blur: f32,
     #[serde(default)]
     pub r_mode: RFieldMode,
     #[serde(default)]
@@ -214,11 +222,15 @@ impl Default for WbppOptions {
             rejection_fraction: 1.0 / 3.0,
             drizzle_scale: 2.0,
             drizzle_pixfrac: 1.0,
+            registration_stars: default_registration_stars(),
+            fwhm_max: 0.0,
+            stack_workers: 0,
             allow_missing_xdrz: true,
             env_window_multiplier: default_env_window_multiplier(),
             env_epsilon: default_env_epsilon(),
             env_power: default_env_power(),
             r_floor: 0.0,
+            r_blur: 0.0,
             r_mode: RFieldMode::Max,
             r_window: 0.0,
             r_contrast: default_r_contrast(),
@@ -229,6 +241,10 @@ impl Default for WbppOptions {
 
 fn default_allow_missing_xdrz() -> bool {
     true
+}
+
+fn default_registration_stars() -> usize {
+    240
 }
 
 fn default_r_contrast() -> f32 {
@@ -421,14 +437,26 @@ pub fn validate_request(request: &WbppCommand) -> Result<(), WbppError> {
         ));
     }
     let options = &request.options;
+    if !(8..=4096).contains(&options.registration_stars)
+        || !options.fwhm_max.is_finite()
+        || options.fwhm_max < 0.0
+    {
+        return Err(WbppError::Message(
+            "invalid registration star count or FWHM limit".into(),
+        ));
+    }
+    if options.stack_workers > crate::drizzle::MAX_STACK_WORKERS {
+        return Err(WbppError::Message("invalid Drizzle worker limit".into()));
+    }
     if !options.r_window.is_finite()
         || options.r_window < 0.0
         || !options.r_contrast.is_finite()
         || options.r_contrast <= 0.8
+        || !(0.0..=20.0).contains(&options.r_blur)
         || options.ref_frames > 64
     {
         return Err(WbppError::Message(
-            "invalid R-field window, contrast, or reference frame count".into(),
+            "invalid R-field window, contrast, blur, or reference frame count".into(),
         ));
     }
     crate::config::RejectionConfig {
@@ -512,14 +540,17 @@ pub fn run_calibrated_pws_with_progress(
         .collect();
     let median_exposure = select_median(&mut exposures).unwrap_or(1.0);
     let registration = RegistrationConfig {
-        max_stars: 240,
+        max_stars: request.options.registration_stars,
         ..RegistrationConfig::default()
     };
-    let mut frames = Vec::with_capacity(enabled.len());
-    let mut metrics = Vec::with_capacity(enabled.len());
-    let mut catalogs = Vec::with_capacity(enabled.len());
-    let mut measured_fwhm = Vec::with_capacity(enabled.len());
-    progress("Reading and measuring frames", 0, enabled.len());
+    let input_count = enabled.len();
+    let mut frames = Vec::with_capacity(input_count);
+    let mut metrics = Vec::with_capacity(input_count);
+    let mut catalogs = Vec::with_capacity(input_count);
+    let mut measured_fwhm = Vec::with_capacity(input_count);
+    let mut usable = Vec::with_capacity(input_count);
+    let mut warnings = Vec::new();
+    progress("Reading and measuring frames", 0, input_count);
     for (index, (frame, raster_path)) in enabled.iter().zip(&raster_paths).enumerate() {
         let mut pixels = read_f32_le(raster_path, shape.pixel_count())?;
         let exposure_scale = median_exposure / positive(frame.exposure).unwrap_or(median_exposure);
@@ -533,6 +564,17 @@ pub fn run_calibrated_pws_with_progress(
         // The WBPP PSF measurement is less sensitive to isolated pixel peaks
         // than the local half-maximum estimate. Use the latter as a fallback.
         let fwhm = positive(frame.fwhm).or_else(|| positive(estimate_fwhm(&raster, &stars)));
+        let limit = request.options.fwhm_max;
+        if limit > 0.0 && !fwhm.is_some_and(|value| value <= limit) {
+            let measured =
+                fwhm.map_or_else(|| "unavailable".into(), |value| format!("{value:.2} px"));
+            warnings.push(format!(
+                "Skipping {}: FWHM {measured}, limit {limit:.2} px",
+                frame.source.display()
+            ));
+            progress("Reading and measuring frames", index + 1, input_count);
+            continue;
+        }
         measured_fwhm.push(fwhm);
         metrics.push(FrameMetrics {
             noise: positive(estimate_noise(&raster))
@@ -543,7 +585,14 @@ pub fn run_calibrated_pws_with_progress(
         });
         frames.push(raster);
         catalogs.push(stars);
-        progress("Reading and measuring frames", index + 1, enabled.len());
+        usable.push(*frame);
+        progress("Reading and measuring frames", index + 1, input_count);
+    }
+    if usable.is_empty() {
+        return Err(WbppError::Message(format!(
+            "No frames met the FWHM limit of {:.2} px",
+            request.options.fwhm_max
+        )));
     }
     let config = crate::config::PwsConfig {
         clarity_exponent: request.options.clarity_exponent,
@@ -553,8 +602,7 @@ pub fn run_calibrated_pws_with_progress(
         flux_power: request.options.flux_power,
         sharp_weight: request.options.sharp_weight,
     };
-    let mut warnings = Vec::new();
-    let seeds: Vec<_> = enabled
+    let seeds: Vec<_> = usable
         .iter()
         .map(|frame| {
             let path = frame.xdrz.as_deref()?;
@@ -579,7 +627,7 @@ pub fn run_calibrated_pws_with_progress(
     );
     for &candidate in reference_candidates.iter().skip(1).take(2) {
         let registered = transforms.iter().flatten().count();
-        if registered * 2 >= enabled.len() || catalogs[candidate].len() < registration.min_matches {
+        if registered * 2 >= usable.len() || catalogs[candidate].len() < registration.min_matches {
             break;
         }
         let (alternative, counts) =
@@ -590,7 +638,7 @@ pub fn run_calibrated_pws_with_progress(
             reference_index = candidate;
         }
     }
-    for (frame, transform) in enabled.iter().zip(&transforms) {
+    for (frame, transform) in usable.iter().zip(&transforms) {
         if transform.is_none() {
             warnings.push(format!(
                 "Skipping {}: registration could not be verified",
@@ -687,6 +735,7 @@ pub fn run_calibrated_pws_with_progress(
         request.options.r_mode,
         request.options.r_window,
         request.options.r_contrast,
+        request.options.r_blur,
         growth_in_psf,
     )
     .map_err(|error| WbppError::Message(error.to_string()))?;
@@ -714,6 +763,7 @@ pub fn run_calibrated_pws_with_progress(
             max_fraction: request.options.rejection_fraction,
             sky: select_median(&mut sky_samples).unwrap_or(0.0),
         },
+        request.options.stack_workers,
         |done, total| progress("Drizzle stacking (rows)", done, total),
     )
     .map_err(|error| WbppError::Message(error.to_string()))?;
@@ -761,7 +811,7 @@ pub fn run_calibrated_pws_with_progress(
     progress("Writing output rasters", 3, 3);
     Ok(WbppRunResult {
         status: "ok".to_string(),
-        frame_count: enabled.len(),
+        frame_count: input_count,
         raster_shape: [output_shape.height, output_shape.width],
         output_raster,
         output_neff,
@@ -1166,7 +1216,7 @@ mod tests {
             render_star_field(256, 256, &frame_points).pixels(),
         )
         .expect("write frame");
-        let request = WbppCommand {
+        let mut request = WbppCommand {
             schema: "dwt-wbpp-command/1".to_string(),
             source: "test".to_string(),
             calibrated_directory: root.clone(),
@@ -1225,6 +1275,21 @@ mod tests {
         )
         .expect("read output");
         assert!(output.iter().any(|value| *value > 1.0));
+
+        request.frames[1].fwhm = Some(4.0);
+        request.options.registration_stars = 120;
+        request.options.fwhm_max = 3.0;
+        request.options.r_blur = 2.0;
+        request.options.stack_workers = 1;
+        let filtered = run_calibrated_pws(&request).expect("run with frame and R-field controls");
+        assert_eq!(filtered.frame_count, 2);
+        assert_eq!(filtered.registered_frames, 1);
+        assert_eq!(filtered.sharp_reference_frames, 1);
+        assert!(filtered.warnings.iter().any(|w| w.contains("b.xisf: FWHM")));
+
+        request.options.fwhm_max = 1.0;
+        let error = run_calibrated_pws(&request).expect_err("FWHM limit should reject every frame");
+        assert!(error.to_string().contains("No frames met the FWHM limit"));
         fs::remove_dir_all(root).expect("remove test directory");
     }
 

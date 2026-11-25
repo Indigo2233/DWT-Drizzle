@@ -9,7 +9,7 @@ use crate::pws::{erf_complement, select_median};
 
 const BLOCK: usize = 64;
 const ANCHOR_FRAMES: usize = 48;
-const MAX_WORKERS: usize = 8;
+pub(crate) const MAX_STACK_WORKERS: usize = 8;
 
 struct OutputBand<'a> {
     start_y: usize,
@@ -25,6 +25,7 @@ pub(crate) fn stack_winsorized(
     request: SimilarityDrizzleRequest<'_>,
     plan: SimilarityCanvasPlan,
     rejection: RejectionConfig,
+    worker_limit: usize,
     mut progress: impl FnMut(usize, usize),
 ) -> BackendResult<DrizzleResult> {
     let SimilarityDrizzleRequest {
@@ -59,9 +60,14 @@ pub(crate) fn stack_winsorized(
     let mut frame_count = vec![0; pixels];
 
     let block_rows = plan.height.div_ceil(BLOCK);
+    let worker_limit = if worker_limit == 0 {
+        MAX_STACK_WORKERS
+    } else {
+        worker_limit
+    };
     let workers = thread::available_parallelism()
         .map_or(1, usize::from)
-        .min(MAX_WORKERS)
+        .min(worker_limit)
         .min(block_rows);
     let band_height = (block_rows.div_ceil(workers) * BLOCK).min(plan.height);
     let band_pixels = band_height * plan.width;
@@ -407,6 +413,7 @@ mod tests {
             },
             plan,
             RejectionConfig::default(),
+            0,
             |done, total| progress.push((done, total)),
         )?;
         assert_eq!(progress.first(), Some(&(0, plan.height)));

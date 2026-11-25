@@ -44,9 +44,10 @@ WBPP > Pipeline > Pipeline scripting > Pipeline builder
 ```
 
 Click **Run**. The **DWT-Drizzle (Rust) Settings** dialog opens once before the
-first WBPP processing step. Use **Add files...** to select original or calibrated
-frames to exclude from the Rust run. **Save and continue** applies the settings to all DWT groups in this run
-and saves them in `<WBPP output>/DWT/dwt-backend.json` for the next run.
+first WBPP processing step. **Stack** contains Drizzle, frame and registration
+settings. **PWS** and **R field** contain weights, clipping and envelope settings.
+**Save and continue** applies the settings to all DWT groups and saves them in
+`<WBPP output>/DWT/dwt-backend.json` for the next run.
 **Cancel run** stops the pipeline and leaves the saved settings intact.
 
 `DWT-Drizzle/pipeline-builder.js` runs with the saved settings. WBPP automation
@@ -61,20 +62,34 @@ Optionally select `DWT-Drizzle/event-script.js` in the Event Script field.
 The script reads `dwt-backend.json` next to the selected Pipeline Builder,
 then applies an optional project override at
 `<WBPP output>/DWT/dwt-backend.json`. See the [configuration example](dwt-backend.json.example).
-`fluxPower` and `detailSnr` default to zero.
+WBPP provides the input files, output directory, filter groups, and debayering.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `drizzleScale` | `1.0` | Output pixels per input pixel. Set `2.0` for a 2× Drizzle canvas. |
 | `drizzlePixfrac` | `1.0` | Drop width in input pixels. |
+| `drizzleEnabled` | `true` | Disabling this uses 1× and pixfrac 1 while keeping registration active. |
 | `clarityExponent` | `20.0` | PWS clarity parameter A. Lower values reduce the influence of frame FWHM on detail weights. |
-| `excludeFrames` | `[]` | Full paths to original or calibrated frames to omit from this Rust run. Matching occurs before raster export. |
+| `registrationStars` | `240` | Maximum catalog stars per frame, from 8 to 4096. |
+| `frameLimit` | `0` | Use the first N active frames in each WBPP group. Zero uses all. |
+| `fwhmMax` | `0` | FWHM limit in input pixels. Positive values reject frames above the limit or without a valid measurement. |
+| `excludeFrames` | `[]` | Legacy JSON setting for paths to omit before raster export. |
 | `referenceFrames` | `0` | Number of sharp registered frames used for the median reference. Zero uses up to eight. |
 | `rejectionSigma` | `3.5` | Rejection threshold multiplier. Zero disables rejection. |
 | `rejectionFraction` | `1/3` | Maximum rejected fraction at a pixel. If more samples are flagged, the stack keeps all samples at that pixel. |
+| `stackWorkers` | `0` | Drizzle worker limit, up to eight. Zero uses the automatic limit. |
+| `snrExponent`, `snrClip` | `2`, `3` | Background SNR exponent B and SNR weight clipping bound. |
+| `detailSnr`, `fluxPower`, `sharpWeight` | `0`, `0`, `0` | Detail SNR exponent β, flux exponent and global sharpness exponent. |
 | `rFieldMode` | `"max"` | Local peak envelope. `"band"` weights band-pass structures. `"ctn"` uses contrast relative to noise. |
+| `rFieldBlur`, `rFieldFloor` | `0`, `0` | Gaussian sigma on the R-field grid and minimum R-field value. Positive blur selects the smoothed local-peak envelope. |
 | `rFieldWindow` | `0.0` | Band-pass window in output pixels. Zero sizes the window from the reference FWHM. |
 | `rFieldContrast` | `3.0` | Signal-to-noise level for full detail weight in `"ctn"` mode. |
+| `envWindowMultiplier`, `envEpsilon`, `envPower` | `2`, `16`, `1` | Envelope window multiplier, noise term and exponent. |
+
+The Python application also exposes GPU, raw CFA and RGB controls, gradient and
+radial background correction, crop and reference-grid outputs, alternate rejection
+scales, PSF-matched drops, two-pass weights and automatic A tuning. These options
+require additional support in the WBPP Rust path.
 
 ## Handoff contract
 
@@ -122,8 +137,8 @@ The WBPP pipeline-builder currently:
    `<WBPP output>/DWT/runs/<group>/master_dwt_<group>.xisf`.
 
 Current support covers regular single-channel groups and separate debayered
-channels. Raw CFA Drizzle, wgpu, radial distortion, and adaptive star-support
-dilation are open implementation areas. The Rust result JSON records the
+channels. Raw CFA Drizzle, wgpu, and radial distortion are open implementation
+areas. The Rust result JSON records the
 registered-frame count, fallback counts, and the number of sharp reference frames.
 Calibrated frames remain in memory. The backend checks available RAM before
 loading a group and again before allocating the Drizzle canvas. Reduce the

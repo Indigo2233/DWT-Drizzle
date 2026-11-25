@@ -5,7 +5,7 @@ use crate::geometry::SimilarityTransform;
 use crate::pws::{PwsWeights, validate_frame_set};
 
 mod rejection;
-pub(crate) use rejection::stack_winsorized;
+pub(crate) use rejection::{MAX_STACK_WORKERS, stack_winsorized};
 
 /// Translation from native frame coordinates to the reference frame.
 #[derive(Debug, Clone, Copy, PartialEq)]

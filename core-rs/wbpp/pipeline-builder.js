@@ -57,6 +57,11 @@ dwtOperationBlock._run = function( env, requestInterruption )
          console.warningln( "** Warning: DWT-Drizzle skips undebayered CFA group " + group.folderName( false ) + "." );
          continue;
       }
+      if ( cfg.frameLimit > 0 && activeFrames.length > cfg.frameLimit )
+      {
+         console.noteln( "* DWT-Drizzle frame limit: using the first " + cfg.frameLimit + " of " + activeFrames.length + " active frames" );
+         activeFrames = activeFrames.slice( 0, cfg.frameLimit );
+      }
       let firstSource = dwtSourceForFrame( activeFrames[ 0 ] );
       let firstWindow = ImageWindow.open( firstSource )[ 0 ];
       if ( firstWindow == null || firstWindow.isNull )
@@ -194,20 +199,24 @@ function makeDwtRequest( engine, outputDirectory, width, height, config )
       },
       options: {
          clarity_exponent: config.clarityExponent,
-         snr_exponent: 2.0,
-         snr_clip: 3.0,
+         snr_exponent: config.snrExponent,
+         snr_clip: config.snrClip,
          detail_snr: config.detailSnr,
          flux_power: config.fluxPower,
-         sharp_weight: 0.0,
+         sharp_weight: config.sharpWeight,
          rejection_sigma: config.rejectionSigma,
          rejection_fraction: config.rejectionFraction,
-         drizzle_scale: config.drizzleScale,
-         drizzle_pixfrac: config.drizzlePixfrac,
+         drizzle_scale: config.drizzleEnabled ? config.drizzleScale : 1.0,
+         drizzle_pixfrac: config.drizzleEnabled ? config.drizzlePixfrac : 1.0,
+         registration_stars: config.registrationStars,
+         fwhm_max: config.fwhmMax,
+         stack_workers: config.stackWorkers,
          allow_missing_xdrz: true,
-         env_window_multiplier: 2.0,
-         env_epsilon: 16.0,
-         env_power: 1.0,
-         r_floor: 0.0,
+         env_window_multiplier: config.envWindowMultiplier,
+         env_epsilon: config.envEpsilon,
+         env_power: config.envPower,
+         r_floor: config.rFieldFloor,
+         r_blur: config.rFieldBlur,
          r_mode: config.rFieldMode,
          r_window: config.rFieldWindow,
          r_contrast: config.rFieldContrast,
@@ -313,18 +322,11 @@ function readDwtConfiguration( engine, strictProject )
       requestFile: "",
       useXdrzSeeds: false,
       excludeFrames: [],
-      clarityExponent: 20.0,
-      detailSnr: 0.0,
-      fluxPower: 0.0,
-      rejectionSigma: 3.5,
-      rejectionFraction: 1.0 / 3.0,
-      drizzleScale: 1.0,
-      drizzlePixfrac: 1.0,
-      rFieldMode: "max",
-      rFieldWindow: 0.0,
-      rFieldContrast: 3.0,
-      referenceFrames: 0
+      drizzleEnabled: true,
+      rFieldMode: "max"
    };
+   for ( let field of dwtNumericSettings() )
+      config[ field.key ] = field.initial;
    applyDwtConfiguration( config, readDwtConfigObject( prefix + "dwt-backend.json", false ) );
    applyDwtConfiguration( config, readDwtConfigObject( engine.outputDirectory + "/DWT/dwt-backend.json", strictProject ) );
    return config;
@@ -385,6 +387,8 @@ function applyDwtConfiguration( config, parsed )
       config.requestFile = parsed.requestFile;
    if ( typeof parsed.useXdrzSeeds == "boolean" )
       config.useXdrzSeeds = parsed.useXdrzSeeds;
+   if ( typeof parsed.drizzleEnabled == "boolean" )
+      config.drizzleEnabled = parsed.drizzleEnabled;
    if ( Array.isArray( parsed.excludeFrames ) )
       config.excludeFrames = parsed.excludeFrames.filter( path => typeof path == "string" && path.trim().length > 0 );
    if ( [ "max", "band", "ctn" ].indexOf( parsed.rFieldMode ) >= 0 )
@@ -400,17 +404,50 @@ function applyDwtConfiguration( config, parsed )
 function dwtNumericSettings()
 {
    return [
-      { key: "clarityExponent", label: "Clarity A", valid: v => v >= 0, hint: "Enter 0 or greater." },
-      { key: "drizzleScale", label: "Drizzle scale", valid: v => v > 0, hint: "Enter a value greater than 0." },
-      { key: "drizzlePixfrac", label: "Drizzle pixfrac", valid: v => v > 0 && v <= 1, hint: "Enter a value greater than 0 and at most 1." },
-      { key: "referenceFrames", label: "Reference frames", valid: v => Number.isInteger( v ) && v >= 0 && v <= 64,
-         hint: "Enter a whole number from 0 to 64. Zero uses up to eight frames." },
-      { key: "rejectionSigma", label: "Rejection sigma", valid: v => v >= 0, hint: "Enter 0 or greater. Zero disables rejection." },
-      { key: "rejectionFraction", label: "Max rejected fraction", valid: v => v >= 0 && v <= 1, hint: "Enter a fraction from 0 to 1." },
-      { key: "detailSnr", label: "Detail SNR exponent", valid: v => true, hint: "Enter a number." },
-      { key: "fluxPower", label: "Flux exponent", valid: v => true, hint: "Enter a number." },
-      { key: "rFieldWindow", label: "R field window", valid: v => v >= 0, hint: "Enter 0 or greater. Zero selects an automatic window." },
-      { key: "rFieldContrast", label: "R field contrast", valid: v => v > 0.8, hint: "Enter a value greater than 0.8." }
+      { page: "Stack", key: "clarityExponent", label: "Clarity A", initial: 20, valid: v => v >= 0,
+         hint: "Enter 0 or greater." },
+      { page: "Stack", key: "rejectionSigma", label: "Rejection k", initial: 3.5, valid: v => v >= 0,
+         hint: "Enter 0 or greater. Zero disables pixel rejection." },
+      { page: "Stack", key: "registrationStars", label: "Catalog stars", initial: 240,
+         valid: v => Number.isInteger( v ) && v >= 8 && v <= 4096, hint: "Enter 8 to 4096 stars per frame." },
+      { page: "Stack", key: "frameLimit", label: "Frame limit", initial: 0,
+         valid: v => Number.isSafeInteger( v ) && v >= 0, hint: "Use the first N active frames per WBPP group. Zero uses all." },
+      { page: "Stack", key: "drizzleScale", label: "Drizzle scale", initial: 1, valid: v => v > 0,
+         hint: "Enter a value greater than 0." },
+      { page: "Stack", key: "drizzlePixfrac", label: "Pixfrac", initial: 1, valid: v => v > 0 && v <= 1,
+         hint: "Enter a value greater than 0 and at most 1." },
+      { page: "Stack", key: "fwhmMax", label: "FWHM limit (px)", initial: 0, valid: v => v >= 0,
+         hint: "Reject frames above this FWHM. Zero disables the limit." },
+      { page: "Stack", key: "referenceFrames", label: "Reference frames", initial: 0,
+         valid: v => Number.isInteger( v ) && v >= 0 && v <= 64, hint: "Enter 0 to 64. Zero uses up to eight sharp frames." },
+      { page: "PWS", key: "snrExponent", label: "SNR exponent B", initial: 2, valid: v => v >= 0,
+         hint: "Enter 0 or greater." },
+      { page: "PWS", key: "snrClip", label: "SNR weight clip", initial: 3, valid: v => v >= 0,
+         hint: "Values at or below 1 disable clipping." },
+      { page: "PWS", key: "detailSnr", label: "Detail SNR β", initial: 0, valid: v => true,
+         hint: "Enter 1 for the Python GUI's bright-sky compensation." },
+      { page: "PWS", key: "fluxPower", label: "Flux exponent", initial: 0, valid: v => true,
+         hint: "Zero disables flux weighting." },
+      { page: "PWS", key: "sharpWeight", label: "Global sharpness", initial: 0, valid: v => v >= 0,
+         hint: "Enter an additional global clarity exponent. Zero disables it." },
+      { page: "PWS", key: "rejectionFraction", label: "Max rejected fraction", initial: 1.0 / 3.0,
+         valid: v => v >= 0 && v <= 1, hint: "Enter a fraction from 0 to 1." },
+      { page: "PWS", key: "stackWorkers", label: "Stacking workers", initial: 0,
+         valid: v => Number.isInteger( v ) && v >= 0 && v <= 8, hint: "Enter 0 to 8. Zero selects up to eight workers automatically." },
+      { page: "R field", key: "rFieldBlur", label: "Blur σ (px)", initial: 0, valid: v => v >= 0 && v <= 20,
+         hint: "Enter 0 to 20. A positive value uses a smoothed local-peak field." },
+      { page: "R field", key: "rFieldFloor", label: "R floor", initial: 0, valid: v => v >= 0 && v <= 0.95,
+         hint: "Enter a fraction from 0 to 0.95." },
+      { page: "R field", key: "rFieldWindow", label: "Band-pass window", initial: 0, valid: v => v >= 0,
+         hint: "Enter 0 or greater. Zero selects an automatic window." },
+      { page: "R field", key: "rFieldContrast", label: "Contrast threshold", initial: 3, valid: v => v > 0.8,
+         hint: "Enter a value greater than 0.8 for contrast-to-noise mode." },
+      { page: "R field", key: "envWindowMultiplier", label: "Envelope window ×", initial: 2, valid: v => v > 0,
+         hint: "Enter a positive window multiplier." },
+      { page: "R field", key: "envEpsilon", label: "Envelope noise ε", initial: 16, valid: v => v >= 0,
+         hint: "Enter 0 or greater." },
+      { page: "R field", key: "envPower", label: "Envelope exponent", initial: 1, valid: v => v > 0,
+         hint: "Enter a positive exponent." }
    ];
 }
 
