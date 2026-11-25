@@ -40,7 +40,16 @@ dwtOperationBlock._run = function( env, requestInterruption )
       }
       let activeFrames = group.activeFrames().filter( function( frame )
       {
-         return dwtSourceForFrame( frame ) != undefined;
+         let source = dwtSourceForFrame( frame );
+         if ( source == undefined )
+            return false;
+         let input = frame.fileItem.filePath;
+         if ( cfg.excludeFrames.has( dwtPathKey( input ) ) || cfg.excludeFrames.has( dwtPathKey( source ) ) )
+         {
+            console.noteln( "* DWT-Drizzle excluded frame: " + input );
+            return false;
+         }
+         return true;
       } );
       if ( activeFrames.length == 0 )
          continue;
@@ -152,7 +161,7 @@ function makeDwtRequest( engine, outputDirectory, width, height, config )
          dtype: "float32-le"
       },
       options: {
-         clarity_exponent: 20.0,
+         clarity_exponent: config.clarityExponent,
          snr_exponent: 2.0,
          snr_clip: 3.0,
          detail_snr: config.detailSnr,
@@ -273,6 +282,8 @@ function readDwtConfiguration( engine )
       executable: prefix + "bin/dwt-backend.exe",
       requestFile: "",
       useXdrzSeeds: false,
+      excludeFrames: new Set(),
+      clarityExponent: 20.0,
       detailSnr: 0.0,
       fluxPower: 0.0,
       drizzleScale: 1.0,
@@ -304,6 +315,12 @@ function applyDwtConfiguration( config, configFile )
          config.requestFile = parsed.requestFile;
       if ( typeof parsed.useXdrzSeeds == "boolean" )
          config.useXdrzSeeds = parsed.useXdrzSeeds;
+      if ( Array.isArray( parsed.excludeFrames ) )
+         config.excludeFrames = new Set( parsed.excludeFrames
+            .filter( path => typeof path == "string" && path.trim().length > 0 )
+            .map( dwtPathKey ) );
+      if ( typeof parsed.clarityExponent == "number" && isFinite( parsed.clarityExponent ) && parsed.clarityExponent >= 0 )
+         config.clarityExponent = parsed.clarityExponent;
       if ( typeof parsed.detailSnr == "number" && isFinite( parsed.detailSnr ) )
          config.detailSnr = parsed.detailSnr;
       if ( typeof parsed.fluxPower == "number" && isFinite( parsed.fluxPower ) )
@@ -330,6 +347,11 @@ function applyDwtConfiguration( config, configFile )
 function sanitizeDwtName( value )
 {
    return String( value ).replace( /[^A-Za-z0-9_.-]+/g, "_" );
+}
+
+function dwtPathKey( path )
+{
+   return String( path ).trim().replace( /\\/g, "/" ).toLowerCase();
 }
 
 function dwtSourceForFrame( frame )

@@ -528,7 +528,9 @@ pub fn run_calibrated_pws_with_progress(
             .map_err(|error| WbppError::Message(error.to_string()))?;
         let stars = detect_stars(&raster, registration)
             .map_err(|error| WbppError::Message(error.to_string()))?;
-        let fwhm = positive(estimate_fwhm(&raster, &stars)).or_else(|| positive(frame.fwhm));
+        // The WBPP PSF measurement is less sensitive to isolated pixel peaks
+        // than the local half-maximum estimate. Use the latter as a fallback.
+        let fwhm = positive(frame.fwhm).or_else(|| positive(estimate_fwhm(&raster, &stars)));
         measured_fwhm.push(fwhm);
         metrics.push(FrameMetrics {
             noise: positive(estimate_noise(&raster))

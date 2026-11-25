@@ -1,6 +1,8 @@
 {
   "executable": "C:/Program Files/PixInsight/src/scripts/DWT-Drizzle/bin/dwt-backend.exe",
   "useXdrzSeeds": false,
+  "excludeFrames": [],
+  "clarityExponent": 20.0,
   "detailSnr": 0.0,
   "fluxPower": 0.0,
   "drizzleScale": 1.0,

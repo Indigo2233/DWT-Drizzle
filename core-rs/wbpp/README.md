@@ -58,6 +58,8 @@ then applies an optional project override at
 | --- | --- | --- |
 | `drizzleScale` | `1.0` | Output pixels per input pixel. Set `2.0` for a 2× Drizzle canvas. |
 | `drizzlePixfrac` | `1.0` | Drop width in input pixels. |
+| `clarityExponent` | `20.0` | PWS clarity parameter A. Lower values reduce the influence of frame FWHM on detail weights. |
+| `excludeFrames` | `[]` | Full paths to original or calibrated frames to omit from this Rust run. Matching occurs before raster export. |
 | `referenceFrames` | `0` | Number of sharp registered frames used for the median reference. Zero uses up to eight. |
 | `rFieldMode` | `"max"` | Local peak envelope. `"band"` weights band-pass structures. `"ctn"` uses contrast relative to noise. |
 | `rFieldWindow` | `0.0` | Band-pass window in output pixels. Zero sizes the window from the reference FWHM. |
