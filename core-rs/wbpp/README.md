@@ -73,6 +73,7 @@ WBPP provides the input files, output directory, filter groups, and debayering.
 | `registrationStars` | `240` | Maximum catalog stars per frame, from 8 to 4096. |
 | `frameLimit` | `0` | Use the first N active frames in each WBPP group. Zero uses all. |
 | `fwhmMax` | `0` | FWHM limit in input pixels. Positive values reject frames above the limit or without a valid measurement. |
+| `autoRejectFrames` | `true` | Reject isolated low-throughput frames after registration and before reference construction. |
 | `excludeFrames` | `[]` | Legacy JSON setting for paths to omit before raster export. |
 | `referenceFrames` | `0` | Number of sharp registered frames used for the median reference. Zero uses up to eight. |
 | `rejectionSigma` | `3.5` | Rejection threshold multiplier. Zero disables rejection. |
@@ -108,7 +109,13 @@ dwt-backend.exe wbpp-pws <request.json> <result.json>
 
 The Pipeline Builder request uses the `dwt-wbpp-command/1` schema. It records
 the calibrated frame paths, float32 rasters, exposure times, and available WBPP
-quality measurements. XDRZ 1.0 matrices map reference to source.
+quality measurements and observation timestamps. For automatic frame rejection,
+Rust compares local-sky-subtracted apertures of at least 20 matching stars.
+It rejects a frame when the median relative flux is at most 70% of the local
+trend and at most 85% of each side's baseline. Two measured exposures on either
+side must be nearby in time. The process log identifies each rejected frame and
+reports separate registration and integration counts. Pixel rejection still
+handles local outliers within retained frames. XDRZ 1.0 matrices map reference to source.
 
 ```text
 source = M * reference

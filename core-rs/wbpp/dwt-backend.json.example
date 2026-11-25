@@ -13,6 +13,7 @@
   "registrationStars": 240,
   "frameLimit": 0,
   "fwhmMax": 0.0,
+  "autoRejectFrames": true,
   "stackWorkers": 0,
   "drizzleEnabled": true,
   "drizzleScale": 1.0,

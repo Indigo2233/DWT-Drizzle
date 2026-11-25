@@ -11,6 +11,7 @@
       let mode;
       let seeds;
       let drizzle;
+      let autoReject;
       let pages = [ "Stack", "PWS", "R field" ];
       for ( let pageIndex = 0; pageIndex < pages.length; ++pageIndex )
       {
@@ -62,6 +63,11 @@
             switches.add( seeds );
             switches.addStretch();
             page.sizer.add( switches );
+            autoReject = new CheckBox( page );
+            autoReject.text = "Reject isolated low-throughput frames";
+            autoReject.toolTip = "Compare matched stars with neighboring exposures. Requires observation timestamps.";
+            autoReject.checked = config.autoRejectFrames;
+            page.sizer.add( autoReject );
          }
          page.sizer.addStretch();
          tabs.addPage( page, title );
@@ -94,6 +100,7 @@
          settings.rFieldMode = modes[ mode.currentItem ];
          settings.useXdrzSeeds = seeds.checked;
          settings.drizzleEnabled = drizzle.checked;
+         settings.autoRejectFrames = autoReject.checked;
          try
          {
             saveSettings( settings );

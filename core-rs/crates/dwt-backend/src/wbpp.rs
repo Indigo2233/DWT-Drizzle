@@ -4,6 +4,8 @@
 //! geometry files. This module locates those artifacts without requiring the
 //! Python application or a PixInsight process instance.
 
+mod quality;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -119,6 +121,8 @@ pub struct WbppFrame {
     #[serde(default)]
     pub exposure: Option<f32>,
     #[serde(default)]
+    pub observation_timestamp_ms: Option<i64>,
+    #[serde(default)]
     pub raster: Option<PathBuf>,
     #[serde(default)]
     pub background: Option<f32>,
@@ -157,6 +161,8 @@ pub struct WbppRunResult {
     pub output_coverage: PathBuf,
     #[serde(default)]
     pub registered_frames: usize,
+    pub integrated_frames: usize,
+    pub quality_rejected_frames: usize,
     #[serde(default)]
     pub xdrz_transforms: usize,
     pub triangle_frames: usize,
@@ -184,6 +190,8 @@ pub struct WbppOptions {
     pub registration_stars: usize,
     #[serde(default)]
     pub fwhm_max: f32,
+    #[serde(default = "default_auto_reject_frames")]
+    pub auto_reject_frames: bool,
     #[serde(default)]
     pub stack_workers: usize,
     #[serde(default = "default_allow_missing_xdrz")]
@@ -224,6 +232,7 @@ impl Default for WbppOptions {
             drizzle_pixfrac: 1.0,
             registration_stars: default_registration_stars(),
             fwhm_max: 0.0,
+            auto_reject_frames: default_auto_reject_frames(),
             stack_workers: 0,
             allow_missing_xdrz: true,
             env_window_multiplier: default_env_window_multiplier(),
@@ -245,6 +254,10 @@ fn default_allow_missing_xdrz() -> bool {
 
 fn default_registration_stars() -> usize {
     240
+}
+
+fn default_auto_reject_frames() -> bool {
+    true
 }
 
 fn default_r_contrast() -> f32 {
@@ -393,6 +406,7 @@ pub fn request_from_wbpp(root: &Path) -> Result<WbppCommand, WbppError> {
                 noise: None,
                 signal: None,
                 exposure: None,
+                observation_timestamp_ms: None,
                 raster: None,
                 background: None,
             }
@@ -646,6 +660,70 @@ pub fn run_calibrated_pws_with_progress(
             ));
         }
     }
+    let registered_count = transforms.iter().flatten().count();
+    let trail_stars = trail_reference_stars(&catalogs[reference_index]);
+    let mut image_reference_index = reference_index;
+    let mut quality_rejected_frames = 0;
+    if request.options.auto_reject_frames
+        && usable
+            .iter()
+            .filter(|frame| frame.observation_timestamp_ms.is_some())
+            .count()
+            >= 5
+    {
+        progress("Checking frame throughput", 0, 1);
+        let reference_fluxes: Vec<_> = trail_stars
+            .iter()
+            .map(|star| quality::aperture_flux(&frames[reference_index], star))
+            .collect();
+        let throughputs: Vec<_> = usable
+            .iter()
+            .zip(&transforms)
+            .enumerate()
+            .filter_map(|(index, (input, transform))| {
+                let timestamp = input.observation_timestamp_ms?;
+                let exposure = positive(input.exposure)?;
+                let flux = quality::matched_throughput(
+                    &frames[index],
+                    &catalogs[index],
+                    &trail_stars,
+                    &reference_fluxes,
+                    (*transform)?,
+                    registration.match_radius,
+                )?;
+                Some(quality::Throughput {
+                    index,
+                    timestamp,
+                    exposure,
+                    flux,
+                })
+            })
+            .collect();
+        let outliers = quality::throughput_outliers(throughputs);
+        quality_rejected_frames = outliers.len();
+        for (index, fraction) in outliers {
+            transforms[index] = None;
+            warnings.push(format!(
+                "Skipping {}: matched-star throughput was {:.0}% of nearby frames",
+                usable[index].source.display(),
+                fraction * 100.0
+            ));
+        }
+        if quality_rejected_frames > 0 {
+            image_reference_index = if transforms[reference_index].is_some() {
+                transforms[..reference_index].iter().flatten().count()
+            } else {
+                0
+            };
+            let retained: Vec<_> = transforms.iter().map(Option::is_some).collect();
+            retain_frames(&mut frames, &retained);
+            retain_frames(&mut catalogs, &retained);
+            retain_frames(&mut metrics, &retained);
+            retain_frames(&mut measured_fwhm, &retained);
+            retain_frames(&mut transforms, &retained);
+        }
+        progress("Checking frame throughput", 1, 1);
+    }
     let mut registered_fwhm: Vec<_> = measured_fwhm
         .iter()
         .zip(&transforms)
@@ -698,9 +776,8 @@ pub fn run_calibrated_pws_with_progress(
     let sharp_stars = detect_stars(&reference_for_r, registration)
         .map_err(|error| WbppError::Message(error.to_string()))?;
     let sharp_fwhm = estimate_fwhm(&reference_for_r, &sharp_stars)
-        .unwrap_or(metrics[reference_index].fwhm * output_scale as f32);
+        .unwrap_or(metrics[image_reference_index].fwhm * output_scale as f32);
     let native_sigma = median_fwhm / 2.3548;
-    let trail_stars = trail_reference_stars(&catalogs[reference_index]);
     let trail_variances: Vec<_> = frames
         .iter()
         .zip(&catalogs)
@@ -742,7 +819,7 @@ pub fn run_calibrated_pws_with_progress(
     progress("Measuring reference and building R field", 1, 1);
     drop(reference_for_r);
     let region_scores = region_field.pixels();
-    let mut sky_samples: Vec<_> = frames[reference_index]
+    let mut sky_samples: Vec<_> = frames[image_reference_index]
         .pixels()
         .iter()
         .step_by(13)
@@ -816,7 +893,9 @@ pub fn run_calibrated_pws_with_progress(
         output_raster,
         output_neff,
         output_coverage,
-        registered_frames: transforms.iter().flatten().count(),
+        registered_frames: registered_count,
+        integrated_frames: transforms.iter().flatten().count(),
+        quality_rejected_frames,
         xdrz_transforms: registration_counts.xdrz,
         triangle_frames: registration_counts.triangle,
         chained_frames: registration_counts.chained,
@@ -824,6 +903,15 @@ pub fn run_calibrated_pws_with_progress(
         sharp_reference_frames: sharp_frames.len(),
         warnings,
     })
+}
+
+fn retain_frames<T>(frames: &mut Vec<T>, retained: &[bool]) {
+    let mut index = 0;
+    frames.retain(|_| {
+        let keep = retained[index];
+        index += 1;
+        keep
+    });
 }
 
 fn trail_reference_stars(catalog: &[Star]) -> Vec<Star> {
@@ -1137,6 +1225,7 @@ mod tests {
                     noise: Some(1.0),
                     signal: Some(1.0),
                     exposure: Some(1.0),
+                    observation_timestamp_ms: None,
                     raster: Some(rasters.join("Light_001.f32le")),
                     background: Some(0.0),
                 },
@@ -1150,6 +1239,7 @@ mod tests {
                     noise: Some(1.0),
                     signal: Some(1.0),
                     exposure: Some(2.0),
+                    observation_timestamp_ms: None,
                     raster: Some(rasters.join("Light_002.f32le")),
                     background: Some(0.0),
                 },
@@ -1233,6 +1323,7 @@ mod tests {
                     noise: Some(1.0),
                     signal: Some(1.0),
                     exposure: Some(10.0),
+                    observation_timestamp_ms: None,
                     raster: Some(rasters.join("a.f32le")),
                     background: Some(0.0),
                 },
@@ -1246,6 +1337,7 @@ mod tests {
                     noise: Some(1.0),
                     signal: Some(1.0),
                     exposure: Some(10.0),
+                    observation_timestamp_ms: None,
                     raster: Some(rasters.join("b.f32le")),
                     background: Some(0.0),
                 },

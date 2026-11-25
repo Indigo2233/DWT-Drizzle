@@ -95,6 +95,8 @@ dwtOperationBlock._run = function( env, requestInterruption )
          }
          let descriptor = frame.descriptor || {};
          let processed = frame.fileItem.processed[ frame.associatedID ] || {};
+         let solver = frame.fileItem.solverParams || {};
+         let timestamp = solver.timestamp || solver.observationTimestamp;
          let xdrz = cfg.useXdrzSeeds && frame.drizzleFile ? frame.drizzleFile : null;
          prepareRequest.frames.push( {
             enabled: true,
@@ -106,6 +108,7 @@ dwtOperationBlock._run = function( env, requestInterruption )
             noise: isFinite( descriptor.noise ) ? descriptor.noise : null,
             signal: isFinite( descriptor.PSFSignalWeight ) ? descriptor.PSFSignalWeight : null,
             exposure: isFinite( frame.exposureTime ) ? frame.exposureTime : null,
+            observation_timestamp_ms: Number.isSafeInteger( timestamp ) && timestamp > 0 ? timestamp : null,
             raster: rasterFile,
             background: isFinite( descriptor.median ) ? descriptor.median : null
          } );
@@ -210,6 +213,7 @@ function makeDwtRequest( engine, outputDirectory, width, height, config )
          drizzle_pixfrac: config.drizzleEnabled ? config.drizzlePixfrac : 1.0,
          registration_stars: config.registrationStars,
          fwhm_max: config.fwhmMax,
+         auto_reject_frames: config.autoRejectFrames,
          stack_workers: config.stackWorkers,
          allow_missing_xdrz: true,
          env_window_multiplier: config.envWindowMultiplier,
@@ -277,8 +281,11 @@ function executeDwtGroup( env, requestInterruption, cfg, requestFile, groupDirec
    }
    let outputWidth = resultJson.raster_shape[ 1 ];
    let outputHeight = resultJson.raster_shape[ 0 ];
-   let frameSummary = "DWT-Drizzle registered " + resultJson.registered_frames + "/" + resultJson.frame_count
-      + " frames for " + groupName + ", sharp reference frames: " + resultJson.sharp_reference_frames;
+   let integrated = resultJson.integrated_frames ?? resultJson.registered_frames;
+   let frameSummary = "DWT-Drizzle integrated " + integrated + "/" + resultJson.frame_count
+      + " frames for " + groupName + " (registered " + resultJson.registered_frames
+      + ", rejected by throughput " + ( resultJson.quality_rejected_frames ?? 0 )
+      + ", sharp reference " + resultJson.sharp_reference_frames + ")";
    env.params.processLogger.addMessage( frameSummary );
    for ( let warning of ( resultJson.warnings || [] ) )
    {
@@ -322,6 +329,7 @@ function readDwtConfiguration( engine, strictProject )
       requestFile: "",
       useXdrzSeeds: false,
       excludeFrames: [],
+      autoRejectFrames: true,
       drizzleEnabled: true,
       rFieldMode: "max"
    };
@@ -387,6 +395,8 @@ function applyDwtConfiguration( config, parsed )
       config.requestFile = parsed.requestFile;
    if ( typeof parsed.useXdrzSeeds == "boolean" )
       config.useXdrzSeeds = parsed.useXdrzSeeds;
+   if ( typeof parsed.autoRejectFrames == "boolean" )
+      config.autoRejectFrames = parsed.autoRejectFrames;
    if ( typeof parsed.drizzleEnabled == "boolean" )
       config.drizzleEnabled = parsed.drizzleEnabled;
    if ( Array.isArray( parsed.excludeFrames ) )
