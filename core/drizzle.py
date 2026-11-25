@@ -480,17 +480,18 @@ def _fit_sim_dist(p, q, c, rc, d2_lo=-0.08, d2_hi=0.08, n=41):
         if best is None or rms < best[0]:
             best = (rms, float(d2), th, k, ux, uy)
     rms0, d20, th0, k0, ux0, uy0 = best
-    # 抛物线细调（等距网格，三点即可）
+    # Refine the coefficient inside a grid step using squared residuals.
     step = (d2_hi - d2_lo) / (n - 1)
-    cand = []
-    for d2 in (d20 - step, d20, d20 + step):
-        if d2 < d2_lo or d2 > d2_hi:
-            continue
-        th, k, ux, uy, rms = _fit_sim(_dist_warp(p, c, rc, d2), q)
-        cand.append((rms, float(d2), th, k, ux, uy))
-    rms1, d21, th1, k1, ux1, uy1 = min(cand)
-    if rms1 < rms0:
-        return th1, k1, ux1, uy1, rms1, d21
+    if d20 - step >= d2_lo and d20 + step <= d2_hi:
+        left = _fit_sim(_dist_warp(p, c, rc, d20 - step), q)[4] ** 2
+        right = _fit_sim(_dist_warp(p, c, rc, d20 + step), q)[4] ** 2
+        curvature = left + right - 2 * rms0 ** 2
+        if curvature > 0:
+            offset = float(np.clip(0.5 * (left - right) / curvature, -1, 1))
+            d21 = d20 + step * offset
+            th1, k1, ux1, uy1, rms1 = _fit_sim(_dist_warp(p, c, rc, d21), q)
+            if rms1 < rms0:
+                return th1, k1, ux1, uy1, rms1, d21
     return th0, k0, ux0, uy0, rms0, d20
 
 
@@ -729,7 +730,7 @@ def measure_shifts(fs, stars: Sequence[Tuple[int, int]], ref: int = 0,
             if _adopt and 0.9 < k_new < 1.1:
                 sc_i = k_new
             else:
-                th_new, ux, uy, rms = _fit_rigid(s_i[idxm[ok]], q[ok])
+                th_new, ux, uy, rms = _fit_rigid(sc_i * s_i[idxm[ok]], q[ok])
                 th, u = th_new, np.array([ux, uy])
             th_r = math.radians(th)
             ct, st = math.cos(th_r), math.sin(th_r)
@@ -769,11 +770,15 @@ def measure_shifts(fs, stars: Sequence[Tuple[int, int]], ref: int = 0,
                 pf.append((cx, cy))
                 pr.append((rx, ry))
             if len(pf) >= 4:
-                th2, k2, ux2, uy2, rms2 = _fit_sim(np.asarray(pf), np.asarray(pr))
+                pf, pr = np.asarray(pf), np.asarray(pr)
+                th2, k2, ux2, uy2, rms2 = _fit_sim(pf, pr)
+                enough = len(pf) >= 8 if g_i is not None else len(pf) >= 20 and abs(k2 - 1.0) > 3e-3
+                use_scale = enough and 0.9 < k2 < 1.1
+                if not use_scale:
+                    th2, ux2, uy2, rms2 = _fit_rigid(sc_i * pf, pr)
                 if abs(((th2 - th) + 180.0) % 360.0 - 180.0) < 3.0:
                     th, u = th2, np.array([ux2, uy2])
-                    _adopt2 = (len(pf) >= 8) if g_i is not None else (len(pf) >= 20 and abs(k2 - 1.0) > 3e-3)
-                    if _adopt2 and 0.9 < k2 < 1.1:
+                    if use_scale:
                         sc_i = k2
                     th_s = rms2
         except Exception:
@@ -811,16 +816,19 @@ def measure_shifts(fs, stars: Sequence[Tuple[int, int]], ref: int = 0,
         # 一阶径向畸变：把已匹配上的星对再做一次「相似 + 径向」联合拟合，
         # 明显改善才采纳（否则说明这一帧本来就没有可测的畸变态）。
         try:
-            _c = (w_img / 2.0, h_img / 2.0)
+            _c = ((w_img - 1) / 2.0, (h_img - 1) / 2.0)
             _rc = 0.5 * float(min(w_img, h_img))
-            _dd, _ii = cKDTree(s_ref).query(rot_i + u, k=1, distance_upper_bound=2.0)
+            projected = sc_i * rot_rows_np(s_i, th) + u
+            _dd, _ii = cKDTree(s_ref).query(projected, k=1, distance_upper_bound=2.0)
             _okm = np.isfinite(_dd)
             if int(_okm.sum()) >= 12:
                 _pm = np.asarray(s_i[_okm], np.float64)          # 帧里的星
                 _qm = np.asarray(s_ref[_ii[_okm]], np.float64)   # 对应的参考星
-                _base = float(np.sqrt(np.mean(np.sum((_qm - (rot_i[_okm] + u)) ** 2, axis=1))))
+                _base = float(np.sqrt(np.mean(_dd[_okm] ** 2)))
                 _th2, _k2, _ux2, _uy2, _rms2, _d2 = _fit_sim_dist(_pm, _qm, _c, _rc)
-                if _rms2 < 0.85 * max(_base, 1e-6):
+                warped = _dist_warp(s_i, _c, _rc, _d2)
+                if (0.9 < _k2 < 1.1 and _rms2 < 0.85 * max(_base, 1e-6)
+                        and _verify_all(s_ref, warped, _th2, _k2, [_ux2, _uy2])[0]):
                     th, sc_i = _th2, _k2
                     u = np.array([_ux2, _uy2])
                     dist[i] = _d2
@@ -1119,6 +1127,14 @@ def _rot_deg(theta) -> float:
     return 0.0 if theta is None else float(theta)
 
 
+def drizzle_offsets(dx, dy, theta, scale):
+    """Convert shifts fitted to star indices into pixel-edge coordinates."""
+    angle = np.deg2rad(theta)
+    ct, st = np.cos(angle), np.sin(angle)
+    return (dx + 0.5 * (scale * (ct - st) - 1.0),
+            dy + 0.5 * (scale * (st + ct) - 1.0))
+
+
 def plan_output_rot(shape: Tuple[int, int], dx: np.ndarray, dy: np.ndarray,
                     theta: np.ndarray, scale: float, margin: float = 1.0,
                     k: Optional[np.ndarray] = None) -> Dict:
@@ -1127,18 +1143,17 @@ def plan_output_rot(shape: Tuple[int, int], dx: np.ndarray, dy: np.ndarray,
     θ=0 且 k=1 时与原 plan_output 完全一致（保持测试里的 identity 行为）。
     """
     h, w = float(shape[0]), float(shape[1])
-    cs = np.array([[0.5, 0.5], [w - 0.5, 0.5], [0.5, h - 0.5], [w - 0.5, h - 0.5]])
+    cs = np.array([[0.0, 0.0], [w, 0.0], [0.0, h], [w, h]])
     xs = []
     ys = []
     for i in range(len(dx)):
         if not np.isfinite(dx[i]) or not np.isfinite(dy[i]):
             continue
-        th = math.radians(_rot_deg(theta[i] if theta is not None else 0.0))
-        ct, st = math.cos(th), math.sin(th)
+        th = _rot_deg(theta[i] if theta is not None else 0.0)
         kk = 1.0 if k is None else float(k[i])
         if not np.isfinite(kk):
             kk = 1.0
-        p = kk * (cs @ np.array([[ct, -st], [st, ct]]))          # k·R(θ)·c
+        p = kk * rot_rows_np(cs, th)
         p[:, 0] += -dx[i]
         p[:, 1] += -dy[i]
         xs.append(p[:, 0])
@@ -1852,19 +1867,14 @@ def _drizzle_band(ctx, Y0: int, Y1: int) -> Dict:
             dd = 0.0 if dist is None else float(dist[i])
             if not np.isfinite(dd):
                 dd = 0.0
-            _pm = float(os.environ.get('DWT_CFA_PMUL', '0') or 0)
-            # 液滴边长的两难：取样本足迹 s 时分辨率最高，但相位要靠抖动填满
-            # （8 帧实测 12.3% 空洞，20 帧 3.2%）；取 2s 时任何帧数都铺满，
-            # 代价是每个样本摊到两倍面积（噪声 4.24e-4 vs 6.61e-4，变糊）。
-            # 折中：帧数够多（≥30）说明抖得开，用足迹 s；帧少用 2s 保覆盖。
-            # 真 CFA：同色样本的间距是 2 源像素，液滴必须按这个间距铺满
-            # （即"该颜色在输出网格上的采样单元"），否则相位权重不均会产生
-            # 2×2 亮暗调制（78 帧 1× 实测相位差 4.6%）。锐度不受影响：
-            # 样本落点仍按真实亚像素位置，液滴只决定footprint。
-            _pm = _pm if _pm > 0 else 2.0
-            _pov = (float(os.environ.get('DWT_CFA_POVER', '1.15') or 1.06)
-                    if ctx.get('cfa_sel') is not None else 1.0)
-            Pi = max(1e-6, float(pixfrac) * s * kk * _pm * _pov)
+            _cs = ctx.get('cfa_sel')
+            drop_multiplier = 1.0
+            if _cs is not None:
+                # Bayer samples of the same colour are two input pixels apart.
+                pitch = float(os.environ.get('DWT_CFA_PMUL', '0') or 0)
+                overlap = float(os.environ.get('DWT_CFA_POVER', '1.15') or 1.06)
+                drop_multiplier = (pitch if pitch > 0 else 2.0) * overlap
+            Pi = max(1e-6, float(pixfrac) * s * kk * drop_multiplier)
             ux, uy = -float(dx[i]), -float(dy[i])
             j0, j1 = _band_rows(plan, th, uy, Y0, Y1, h, w, Pi, kk, dd)
             if j1 <= j0:
@@ -1874,8 +1884,6 @@ def _drizzle_band(ctx, Y0: int, Y1: int) -> Dict:
             if _pm is not None and float(_pm[k]) > 0.05:
                 strip = _psfmatch_blur(strip, float(_pm[k]) / max(float(s), 1e-6))
             X, Y = _xy_rows(j0, j1, w, plan, th, ux, uy, kk, dd, h)
-            _cs = ctx.get('cfa_sel')
-            strip0 = strip
             if _cs is not None:
                 _m2, _oy, _ox = _cs
                 _ry = (np.arange(j0, j1) + _oy) % 2

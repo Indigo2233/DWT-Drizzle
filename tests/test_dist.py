@@ -27,13 +27,15 @@ def make(d2_true, n=180, seed=7, h=1200, w=1600, noise=0.1):
 
 def main():
     ok = True
-    for d2_true in (0.0, 0.010, -0.014):
+    for d2_true in (0.0, 0.0005, 0.010, -0.014):
         p, q, c, rc = make(d2_true)
         rms_sim = D._fit_sim(p, q)[4]
         th, k, ux, uy, rms, d2_hat = D._fit_sim_dist(p, q, c, rc)
         good = (abs(d2_hat + d2_true) < 0.006 and rms < rms_sim * 0.9) or \
                (d2_true == 0.0 and abs(d2_hat) < 0.004)
-        print('真值 d2=%+.3f → 解得 %+.4f  残差 相似 %.3f → 带畸变 %.3f px  %s'
+        if d2_true == 0.0005:
+            good = abs(d2_hat + d2_true) < 0.0001 and rms < rms_sim * 0.95
+        print('真值 d2=%+.4f → 解得 %+.4f  残差 相似 %.3f → 带畸变 %.3f px  %s'
               % (d2_true, d2_hat, rms_sim, rms, 'OK' if good else 'FAIL'))
         ok &= good
     print('dist selftest', 'PASS' if ok else 'FAIL')

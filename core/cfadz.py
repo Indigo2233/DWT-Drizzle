@@ -293,7 +293,7 @@ def run_group(frames: List[Path], sources, p, out_dir: Path, stem: str,
     t1 = time.perf_counter()
     g0 = cfa.plane(np.asarray(fs.frame(0), np.float32), pattern, 'G')
     stars = pws.build_star_table(g0, n_star=star_n)
-    from drizzle import measure_shifts
+    from drizzle import drizzle_offsets, measure_shifts
     sh = measure_shifts(fs, stars, ref=0, log=log, guess=None)
     dx = np.asarray(sh['dx'], np.float64)
     dy = np.asarray(sh['dy'], np.float64)
@@ -310,6 +310,7 @@ def run_group(frames: List[Path], sources, p, out_dir: Path, stem: str,
     #   这里固定 k=1（只做平移+旋转重采样），与 PI 的 Bayer drizzle 口径一致。
     if str(os.environ.get('DWT_CFA_K', '1')) != '0':
         kk = np.ones_like(kk)
+    dx, dy = drizzle_offsets(dx, dy, th, kk)
     ok = np.isfinite(dx) & np.isfinite(dy) & np.isfinite(th)
     log(f'[CFA-DZ] 配准 {time.perf_counter() - t1:.1f}s  有效 {int(ok.sum())}/{n}')
 

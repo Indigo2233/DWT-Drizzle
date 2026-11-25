@@ -39,11 +39,12 @@ def main(s=2.0, p=1.0, sigma=1.1, n=160):
 
     ok_rot = all((near180(a) < 0.5) if f else (abs(((a + 180.0) % 360.0) - 180.0) < 0.5)
                  for a, f in zip(th, flip))
-    plan = D.plan_output(fs.shape, np.asarray(sh['dx']), np.asarray(sh['dy']), s, theta=th)
+    dx, dy = D.drizzle_offsets(sh['dx'], sh['dy'], th, sh['scale'])
+    plan = D.plan_output(fs.shape, dx, dy, s, theta=th)
     R = np.zeros((plan['H'], plan['W']), np.float32)
     C = np.ones(len(imgs))
     S = np.ones(len(imgs))
-    res = D.stack_drizzle(fs, R, C, S, np.asarray(sh['dx']), np.asarray(sh['dy']), plan,
+    res = D.stack_drizzle(fs, R, C, S, dx, dy, plan,
                           A=20.0, B=2.0, rej_k=0.0, rej_gate=1.0, sky=0.0, pixfrac=p,
                           band_h=64, theta=th)
     stk = res['stack']

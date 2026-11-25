@@ -49,6 +49,7 @@ def main(s=2.0, p=1.0, sigma=1.1, n=420):
     ok_k = all(abs(a - b) < 0.006 for a, b in zip(k_m, [c[1] for c in cases]))
     ok_sh = np.allclose(dx, tu, atol=0.6) and np.allclose(dy, tv, atol=0.6)
 
+    dx, dy = D.drizzle_offsets(dx, dy, th_m, k_m)
     plan = D.plan_output(fs.shape, dx, dy, s, theta=th_m, k=k_m)
     R = np.zeros((plan['H'], plan['W']), np.float32)
     res = D.stack_drizzle(fs, R, np.ones(len(fs), np.float32), np.ones(len(fs), np.float32),

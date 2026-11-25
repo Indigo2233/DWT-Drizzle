@@ -171,10 +171,40 @@ def test_sampling_gain():
           'p 越小越锐、但要求抖动填满空隙）')
 
 
+def test_rotated_monochrome_drop():
+    # A 180-degree flip is exact at 1x. A wider drop smears the impulse.
+    height, width = 15, 21
+    raw = np.zeros((1, height, width), dtype=np.float32)
+    raw[0, 4, 6] = 1.0
+    fs = FakeFS(raw)
+    theta, scale = np.array([180.0]), np.ones(1)
+    dx, dy = dz.drizzle_offsets(np.array([1.0 - width]), np.array([1.0 - height]), theta, scale)
+    plan = dict(s=1.0, ox=0.0, oy=0.0, W=width, H=height)
+    result = dz.stack_drizzle(fs, np.zeros((height, width), np.float32), scale, scale,
+                              dx, dy, plan, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0,
+                              band_h=8, theta=theta, scale=scale)
+    np.testing.assert_allclose(result['stack'], raw[0, ::-1, ::-1], atol=1e-6)
+
+
+def test_rotated_canvas_contains_projected_corners():
+    width, height = 21, 15
+    angle = math.radians(29.0)
+    ct, st = math.cos(angle), math.sin(angle)
+    dx, dy = np.array([3.0]), np.array([7.0])
+    plan = dz.plan_output((height, width), dx, dy, 1.0, margin=0.0,
+                         theta=np.array([29.0]))
+    for x, y in ((0, 0), (width, 0), (0, height), (width, height)):
+        X = ct * x - st * y - dx[0] + plan['ox']
+        Y = st * x + ct * y - dy[0] + plan['oy']
+        assert -1e-9 <= X <= plan['W'] and -1e-9 <= Y <= plan['H'], (X, Y, plan)
+
+
 if __name__ == '__main__':
     test_axis_matrix()
     test_flux_conservation()
     test_shift_recovery()
     test_equivalence_identity()
     test_sampling_gain()
+    test_rotated_monochrome_drop()
+    test_rotated_canvas_contains_projected_corners()
     print('\n全部通过')

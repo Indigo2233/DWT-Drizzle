@@ -3533,7 +3533,7 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
             '不 drizzle 时四个 CFA 相位只能按整像素落点，星点周围会出现低于天空的坑')
     drz_plan = None
     if drz_on:
-        from drizzle import measure_shifts, plan_output, stack_sharp_reference
+        from drizzle import drizzle_offsets, measure_shifts, plan_output, stack_sharp_reference
         t_sh = time.perf_counter()
         _emit('R 场', 0.10, '量帧间位移')
         _xz = str(getattr(p, 'xdrz', '') or '').strip()
@@ -3739,6 +3739,7 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
             else:
                 fp = 0.0
                 log('[T] 可用的星点流量太少，吞吐权重关闭')
+        dx, dy = drizzle_offsets(dx, dy, th, kk)
         drz_plan = plan_output(fs.shape, dx, dy, drz_s, theta=th, k=kk)
         _frame_ref = str(getattr(p, 'frame', '') or '').strip()
         _inv_grid = 1.0          # 参考栅格相对原生像素的放大倍数（无参考图时为 1）
@@ -3945,10 +3946,11 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
             _s0 = float(np.sin(np.radians(_th0)))
             out = []
             for (x, y) in stars:
+                x, y = x + 0.5, y + 0.5
                 X = _k0 * (_c0 * x - _s0 * y) + _ux0
                 Y = _k0 * (_s0 * x + _c0 * y) + _uy0
-                out.append((int(round(X * scale + plan['ox'])),
-                            int(round(Y * scale + plan['oy']))))
+                out.append((int(round(X * scale + plan['ox'] - 0.5)),
+                            int(round(Y * scale + plan['oy'] - 0.5))))
             return out
         # 输入是否还留着真实的亚像素相位：相位全同 ⇒ 已被对齐器插值过
         kp = np.asarray(sh.get('keep', np.ones(len(dx), bool)), bool)
