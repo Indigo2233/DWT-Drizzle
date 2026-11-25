@@ -190,6 +190,11 @@ LICENSE_TEXT = (
 )
 
 
+def _sources_exist(photos: str) -> bool:
+    sources = [raw.strip().strip('"') for raw in photos.split(";") if raw.strip()]
+    return bool(sources) and all(source and Path(source).exists() for source in sources)
+
+
 def _argv_common(c) -> list:
     """按界面设置组叠加命令行；调参也走同一份，保证两边口径一致。"""
     argv = [str(PYEXE), str(MAINPY), "--cli",
@@ -1021,7 +1026,7 @@ class App(tk.Tk):
     def _scan_channels(self):
         """读帧头列出通道（不含像素），勾选后 --pick 只叠所选"""
         photos = self.v_photos.get().strip()
-        if not photos or not Path(photos).exists():
+        if not _sources_exist(photos):
             messagebox.showerror("素材不存在", "请先在「素材目录」里选一个存在的目录。")
             return
         env = dict(os.environ)
@@ -1408,11 +1413,11 @@ class App(tk.Tk):
 
     def start_tune(self):
         """叠加前自动调参：抽若干帧试几组 A / r_mode，给出建议。"""
-        if self.proc and self.proc.poll() is None:
+        if self.proc is not None:
             messagebox.showinfo("正在运行", "已有任务在跑，等它结束或先停止。")
             return
         c = self._collect()
-        if not c["photos"] or not Path(c["photos"]).exists():
+        if not _sources_exist(c["photos"]):
             messagebox.showerror("素材不存在", f"素材目录不存在：{c['photos']}")
             return
         if not c["out"]:
@@ -1485,10 +1490,11 @@ class App(tk.Tk):
             pass
 
     def start(self):
-        if self.proc and self.proc.poll() is None:
+        # The log reader may still be delivering the final event after exit.
+        if self.proc is not None:
             return
         c = self._collect()
-        if not c["photos"] or not Path(c["photos"]).exists():
+        if not _sources_exist(c["photos"]):
             messagebox.showerror("素材不存在", f"素材目录不存在：\n{c['photos']}")
             return
         if not c["out"]:
@@ -1647,6 +1653,7 @@ class App(tk.Tk):
 
     def _finish(self, code: int):
         self._close_run_log(code if self._log_path else None)
+        self.proc = None
         try:
             if self.mon is not None and self.mon.winfo_exists():
                 self.mon.finish(code)
