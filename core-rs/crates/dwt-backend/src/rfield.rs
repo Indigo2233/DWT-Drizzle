@@ -89,10 +89,18 @@ pub(crate) fn build_drizzle_r_field(
     mode: RFieldMode,
     band_window: f32,
     contrast: f32,
+    growth_in_psf: f32,
 ) -> BackendResult<Frame> {
     let (width, height) = (reference.width(), reference.height());
     if width <= 64 || height <= 64 {
-        return build_r_field_with_mode(reference, config, mode, band_window, contrast);
+        return build_field(
+            reference,
+            config,
+            mode,
+            band_window,
+            contrast,
+            growth_in_psf,
+        );
     }
     let sampled = Frame::new(
         width.div_ceil(2),
@@ -105,10 +113,17 @@ pub(crate) fn build_drizzle_r_field(
             .collect(),
     )?;
     if !sampled.pixels().iter().any(|value| value.is_finite()) {
-        return build_r_field_with_mode(reference, config, mode, band_window, contrast);
+        return build_field(
+            reference,
+            config,
+            mode,
+            band_window,
+            contrast,
+            growth_in_psf,
+        );
     }
     config.sigma_psf *= 0.5;
-    let field = build_r_field_with_mode(&sampled, config, mode, band_window, contrast)?;
+    let field = build_field(&sampled, config, mode, band_window, contrast, growth_in_psf)?;
     expand_sampled_field(&field, reference)
 }
 
@@ -153,6 +168,17 @@ pub(crate) fn build_r_field_with_mode(
     band_window: f32,
     contrast: f32,
 ) -> BackendResult<Frame> {
+    build_field(reference, config, mode, band_window, contrast, 0.0)
+}
+
+fn build_field(
+    reference: &Frame,
+    config: RFieldConfig,
+    mode: RFieldMode,
+    band_window: f32,
+    contrast: f32,
+    growth_in_psf: f32,
+) -> BackendResult<Frame> {
     config.validate()?;
     let width = reference.width();
     let height = reference.height();
@@ -183,13 +209,23 @@ pub(crate) fn build_r_field_with_mode(
             *value -= local;
         }
     }
-    if mode == RFieldMode::Ctn {
+    let grow_pixels = f64::from(growth_in_psf) * f64::from(config.sigma_psf.max(0.5));
+    let (peaks, peak_noise) = if mode == RFieldMode::Ctn {
         let (_, noise) = sky_and_noise(&signal)?;
+        let peaks = if grow_pixels > 0.0 {
+            signal
+                .iter()
+                .map(|value| f64::from(value.max(0.0)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let low = 0.8 * noise;
         let scale = ((contrast.max(1.05) - 0.8) * noise).max(1.0e-30);
         for value in &mut signal {
             *value = (*value - low) / scale;
         }
+        (peaks, noise)
     } else {
         let radius = if mode == RFieldMode::Band {
             band_radius
@@ -198,7 +234,7 @@ pub(crate) fn build_r_field_with_mode(
         };
         let peaks = local_maximum(&signal, width, height, radius);
         let epsilon = f64::from(config.noise_epsilon * sigma);
-        for (value, peak) in signal.iter_mut().zip(peaks) {
+        for (value, &peak) in signal.iter_mut().zip(&peaks) {
             let denominator = peak + epsilon;
             *value = if denominator > 0.0 {
                 (f64::from(*value) / denominator) as f32
@@ -206,20 +242,175 @@ pub(crate) fn build_r_field_with_mode(
                 0.0
             };
         }
+        (peaks, sigma)
+    };
+    for value in &mut signal {
+        *value = value.clamp(0.0, 1.0).powf(config.shape_power);
+    }
+    if grow_pixels > 0.0 {
+        signal = grow_support(&signal, &peaks, peak_noise, width, height, grow_pixels);
     }
     let output = pixels
         .iter()
         .zip(signal)
         .map(|(source, value)| {
             if source.is_finite() {
-                let envelope = value.clamp(0.0, 1.0).powf(config.shape_power);
-                config.floor + (1.0 - config.floor) * envelope
+                config.floor + (1.0 - config.floor) * value
             } else {
                 0.0
             }
         })
         .collect();
     Frame::new(width, height, output)
+}
+
+fn grow_support(
+    field: &[f32],
+    peaks: &[f64],
+    noise: f32,
+    width: usize,
+    height: usize,
+    grow_pixels: f64,
+) -> Vec<f32> {
+    let low = 20.0_f64.log10();
+    let span = 1000.0_f64.log10() - low;
+    // Python mixes four growth intervals with a 50% minimum radius.
+    let levels: Vec<_> = peaks
+        .iter()
+        .map(|&peak| {
+            let brightness = (peak.max(1e-30) / f64::from(noise)).log10();
+            2.0 * (1.0 + ((brightness - low) / span).clamp(0.0, 1.0))
+        })
+        .collect();
+    let mut output = vec![0.0; field.len()];
+    let mut blurred = Vec::new();
+    let mut previous_radius = 0;
+    for level in 2..=4 {
+        let radius = (grow_pixels * f64::from(level) / 4.0).round_ties_even() as usize;
+        if radius != 0 && radius != previous_radius {
+            let peaks = local_maximum(field, width, height, radius);
+            blurred = gaussian_blur(&peaks, width, height, (radius as f64 * 0.5).max(0.8));
+            previous_radius = radius;
+        }
+        let expanded = if radius == 0 { field } else { &blurred };
+        for ((out, &value), &mix) in output.iter_mut().zip(expanded).zip(&levels) {
+            let weight = (1.0 - (mix - f64::from(level)).abs()).max(0.0) as f32;
+            *out += value * weight;
+        }
+    }
+    output
+}
+
+fn gaussian_blur(pixels: &[f64], width: usize, height: usize, sigma: f64) -> Vec<f32> {
+    // scipy.ndimage.gaussian_filter uses a four-sigma cutoff and nearest edges.
+    let radius = (4.0 * sigma + 0.5) as isize;
+    let mut kernel: Vec<_> = (-radius..=radius)
+        .map(|offset| (-0.5 * (offset as f64 / sigma).powi(2)).exp())
+        .collect();
+    let total = kernel.iter().sum::<f64>();
+    for weight in &mut kernel {
+        *weight /= total;
+    }
+    let horizontal: Vec<_> = pixels
+        .chunks_exact(width)
+        .flat_map(|row| {
+            let kernel = &kernel;
+            (0..width).map(move |x| {
+                (-radius..=radius)
+                    .zip(kernel)
+                    .map(|(offset, weight)| {
+                        row[x.saturating_add_signed(offset).min(width - 1)] * weight
+                    })
+                    .sum::<f64>()
+            })
+        })
+        .collect();
+    let mut output = vec![0.0_f64; pixels.len()];
+    for (y, row) in output.chunks_exact_mut(width).enumerate() {
+        for (offset, &weight) in (-radius..=radius).zip(&kernel) {
+            let source = y.saturating_add_signed(offset).min(height - 1) * width;
+            for (value, &sample) in row.iter_mut().zip(&horizontal[source..][..width]) {
+                *value += sample * weight;
+            }
+        }
+    }
+    output.into_iter().map(|value| value as f32).collect()
+}
+
+/// Median major-axis second moment in the Python trail measurement aperture.
+pub(crate) fn measure_trail_variance(
+    frame: &Frame,
+    positions: impl IntoIterator<Item = (usize, usize)>,
+    sigma_psf: f32,
+) -> Option<f32> {
+    let aperture = 3.7 * f64::from(sigma_psf.max(0.5));
+    let half = (aperture.ceil() as usize).saturating_add(3);
+    if half > (frame.width().min(frame.height()) - 1) / 2 {
+        return None;
+    }
+    let inner = aperture.powi(2);
+    let outer = aperture.max((half - 2) as f64).powi(2);
+    let mut edge = Vec::new();
+    let mut moments = Vec::new();
+    for (x, y) in positions {
+        if x < half || y < half || x >= frame.width() - half || y >= frame.height() - half {
+            continue;
+        }
+        let taps = || {
+            (y - half..=y + half).flat_map(|row| {
+                (x - half..=x + half).map(move |column| {
+                    let dx = column as f64 - x as f64;
+                    let dy = row as f64 - y as f64;
+                    let value = frame.pixels()[row * frame.width() + column];
+                    (dx, dy, dx * dx + dy * dy, value)
+                })
+            })
+        };
+        edge.clear();
+        edge.extend(taps().filter_map(|(_, _, distance, value)| {
+            (distance >= outer && value.is_finite()).then_some(value)
+        }));
+        let Some(sky) = select_median(&mut edge) else {
+            continue;
+        };
+        let (mut total, mut mx, mut my, mut mxy) = (0.0, 0.0, 0.0, 0.0);
+        for (dx, dy, _, value) in taps().filter(|tap| tap.2 <= inner && tap.3.is_finite()) {
+            let signal = (f64::from(value) - f64::from(sky)).max(0.0);
+            total += signal;
+            mx += signal * dx * dx;
+            my += signal * dy * dy;
+            mxy += signal * dx * dy;
+        }
+        if total > 0.0 {
+            let major = ((mx + my) + (mx - my).hypot(2.0 * mxy)) / (2.0 * total);
+            moments.push(major as f32);
+        }
+    }
+    select_median(&mut moments)
+}
+
+pub(crate) fn trail_growth_factor(
+    variances: &[Option<f32>],
+    sharp_indices: impl IntoIterator<Item = usize>,
+    sigma_psf: f32,
+) -> f32 {
+    let mut sharp: Vec<_> = sharp_indices
+        .into_iter()
+        .filter_map(|index| variances[index])
+        .collect();
+    let Some(reference) = select_median(&mut sharp) else {
+        return 0.0;
+    };
+    let mut lengths: Vec<_> = variances
+        .iter()
+        .flatten()
+        .map(|value| (12.0 * (value - reference).max(0.0)).sqrt())
+        .collect();
+    lengths.sort_unstable_by(f32::total_cmp);
+    let rank = (lengths.len() - 1) as f32 * 0.9;
+    let low = lengths[rank.floor() as usize];
+    let high = lengths[rank.ceil() as usize];
+    (low + (high - low) * rank.fract()) / sigma_psf.max(0.5)
 }
 
 fn sky_and_noise(pixels: &[f32]) -> BackendResult<(f32, f32)> {
@@ -438,7 +629,7 @@ mod tests {
             (RFieldMode::Band, [0.08, 0.619097, 0.23511066]),
             (RFieldMode::Ctn, [0.08, 1.0, 0.76886064]),
         ] {
-            let field = build_drizzle_r_field(&reference, config, mode, 5.0, 3.0)?;
+            let field = build_drizzle_r_field(&reference, config, mode, 5.0, 3.0, 0.0)?;
             assert_eq!(field.shape(), reference.shape());
             for ((x, y), value) in [(67, 68), (31, 29), (45, 36)].into_iter().zip(expected) {
                 let actual = field.pixel(x, y).unwrap();
@@ -448,6 +639,39 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_growth_matches_python_field() -> BackendResult<()> {
+        let reference = sampled_reference()?;
+        let config = RFieldConfig {
+            sigma_psf: 1.6,
+            floor: 0.08,
+            ..RFieldConfig::default()
+        };
+        for (mode, expected) in [
+            (RFieldMode::Max, [0.15112758, 0.66814786, 0.43168312]),
+            (RFieldMode::Band, [0.13678566, 0.6098097, 0.3554415]),
+            (RFieldMode::Ctn, [0.9922362, 0.9783836, 0.9455689]),
+        ] {
+            let field = build_drizzle_r_field(&reference, config, mode, 5.0, 3.0, 2.07)?;
+            for ((x, y), value) in [(67, 68), (31, 29), (45, 36)].into_iter().zip(expected) {
+                let actual = field.pixel(x, y).unwrap();
+                assert!(
+                    (actual - value).abs() < 5e-5,
+                    "{mode:?} at {x},{y}: {actual} != {value}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trail_measurement_matches_python_aperture() -> BackendResult<()> {
+        let reference = sampled_reference()?;
+        let value = measure_trail_variance(&reference, [(31, 29), (46, 37)], 1.6).unwrap();
+        assert!((value - 3.580_858_5).abs() < 5e-5, "{value}");
         Ok(())
     }
 

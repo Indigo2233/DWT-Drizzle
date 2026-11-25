@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use crate::frame::Frame;
 use crate::geometry::SimilarityTransform;
 use crate::pws::{FrameMetrics, estimate_noise, select_median};
-use crate::register::{RegistrationConfig, Star, detect_stars, estimate_fwhm, register_sequence};
+use crate::register::{
+    RegistrationConfig, Star, detect_stars, estimate_fwhm, match_stars, register_sequence,
+};
 use crate::rfield::RFieldMode;
 
 /// Errors emitted by the WBPP adapter.
@@ -649,6 +651,30 @@ pub fn run_calibrated_pws_with_progress(
         .map_err(|error| WbppError::Message(error.to_string()))?;
     let sharp_fwhm = estimate_fwhm(&reference_for_r, &sharp_stars)
         .unwrap_or(metrics[reference_index].fwhm * output_scale as f32);
+    let native_sigma = median_fwhm / 2.3548;
+    let trail_stars = trail_reference_stars(&catalogs[reference_index]);
+    let trail_variances: Vec<_> = frames
+        .iter()
+        .zip(&catalogs)
+        .zip(&transforms)
+        .map(|((frame, catalog), transform)| {
+            let pairs = match_stars(
+                &trail_stars,
+                catalog,
+                (*transform)?,
+                registration.match_radius,
+            );
+            let positions = pairs
+                .into_iter()
+                .map(|(index, _)| (catalog[index].x as usize, catalog[index].y as usize));
+            crate::rfield::measure_trail_variance(frame, positions, native_sigma)
+        })
+        .collect();
+    let growth_in_psf = crate::rfield::trail_growth_factor(
+        &trail_variances,
+        sharp_frames.iter().map(|&(index, _)| index),
+        native_sigma,
+    );
     let region_field = crate::rfield::build_drizzle_r_field(
         &reference_for_r,
         crate::rfield::RFieldConfig {
@@ -661,6 +687,7 @@ pub fn run_calibrated_pws_with_progress(
         request.options.r_mode,
         request.options.r_window,
         request.options.r_contrast,
+        growth_in_psf,
     )
     .map_err(|error| WbppError::Message(error.to_string()))?;
     progress("Measuring reference and building R field", 1, 1);
@@ -747,6 +774,25 @@ pub fn run_calibrated_pws_with_progress(
         sharp_reference_frames: sharp_frames.len(),
         warnings,
     })
+}
+
+fn trail_reference_stars(catalog: &[Star]) -> Vec<Star> {
+    let peak_limit = catalog.first().map_or(0.0, |star| 0.8 * star.peak);
+    catalog
+        .iter()
+        .enumerate()
+        .filter(|&(index, star)| {
+            star.peak < peak_limit
+                && catalog.iter().enumerate().all(|(other, candidate)| {
+                    index == other
+                        || candidate.peak >= peak_limit
+                        || (star.x - candidate.x).powi(2) + (star.y - candidate.y).powi(2)
+                            >= 25.0_f64.powi(2)
+                })
+        })
+        .take(120)
+        .map(|(_, star)| *star)
+        .collect()
 }
 
 fn reference_candidates(
