@@ -13,6 +13,8 @@
       let drizzle;
       let autoReject;
       let fieldCorrection;
+      let autoCrop;
+      let autoUpdate;
       let pages = [ "Stack", "PWS", "R field" ];
       for ( let pageIndex = 0; pageIndex < pages.length; ++pageIndex )
       {
@@ -64,6 +66,27 @@
             switches.add( seeds );
             switches.addStretch();
             page.sizer.add( switches );
+
+            autoCrop = new CheckBox( page );
+            autoCrop.text = "Autocrop with coverage mask";
+            autoCrop.toolTip = "Intersect the valid coverage masks of channels sharing a reference, then save the largest common rectangle with a crop_mask subimage.";
+            autoCrop.checked = config.autoCrop;
+            let cropCoverage = numericFields.find( entry => entry.field.key == "autoCropCoverage" );
+            let updateCropCoverage = checked => cropCoverage.edit.enabled = checked;
+            autoCrop.onCheck = updateCropCoverage;
+            updateCropCoverage( autoCrop.checked );
+
+            autoUpdate = new CheckBox( page );
+            autoUpdate.text = "Check for updates during each run";
+            autoUpdate.toolTip = "Windows only. Network checks are cached for six hours. Prepared updates install after this DWT operation finishes.";
+            autoUpdate.checked = config.autoUpdate;
+            let updateSwitches = new HorizontalSizer;
+            updateSwitches.spacing = 12;
+            updateSwitches.add( autoCrop );
+            updateSwitches.add( autoUpdate );
+            updateSwitches.addStretch();
+            page.sizer.add( updateSwitches );
+
             autoReject = new CheckBox( page );
             autoReject.text = "Reject isolated low-throughput frames";
             autoReject.toolTip = "Compare matched stars with neighboring exposures. Requires observation timestamps.";
@@ -112,6 +135,8 @@
          settings.drizzleEnabled = drizzle.checked;
          settings.autoRejectFrames = autoReject.checked;
          settings.fieldCorrection = fieldCorrection.checked;
+         settings.autoCrop = autoCrop.checked;
+         settings.autoUpdate = autoUpdate.checked;
          try
          {
             saveSettings( settings );

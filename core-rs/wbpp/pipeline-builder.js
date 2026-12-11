@@ -3,9 +3,12 @@
 // Select this file as Pipeline builder in WBPP:
 //   Pipeline > Pipeline scripting > Pipeline builder
 //
-// The standard WBPP light pipeline is assembled first. The DWT operation is
-// queued before standard integration. Rust can register the calibrated frames.
+// The standard WBPP light pipeline is assembled and the DWT operation is
+// queued before standard integration. Update preparation and installation run
+// once inside the DWT operation, after all component scripts have been loaded.
 
+let dwtBuilderDirectory = File.extractDrive( engine.pipelineBuilderScriptFile )
+   + File.extractDirectory( engine.pipelineBuilderScriptFile );
 engine.pipelineManager.buildPipelineForLight();
 
 let dwtOperationIndex = findDwtInsertionIndex();
@@ -29,9 +32,13 @@ dwtOperationBlock._run = function( env, requestInterruption )
    let dwtDirectory = engine.outputDirectory + "/DWT";
    let cfg = dwtRunConfig || readDwtConfiguration( engine, false );
    let excludedFrames = new Set( cfg.excludeFrames.map( dwtPathKey ) );
+   recoverDwtStagedProducts( engine.outputDirectory + "/master" );
+   if ( cfg.autoUpdate )
+      runDwtUpdatePhase( env, "Prepare" );
 
    let groups = dwtLightGroups();
    let completed = 0;
+   let autocropProducts = [];
    for ( let g = 0; g < groups.length; ++g )
    {
       if ( dwtInterruptionRequested() )
@@ -85,58 +92,72 @@ dwtOperationBlock._run = function( env, requestInterruption )
       let groupSuffix = String( groupHash.hash( group.id ).toHex() ).slice( 0, 12 );
       let groupDirectory = dwtDirectory + "/runs/" + groupName + "~" + groupSuffix;
       ensureDwtDirectory( groupDirectory );
+      cleanupDwtRasterFiles( groupDirectory );
       let prepareRequest = makeDwtRequest( engine, groupDirectory, width, height, cfg );
-      for ( let f = 0; f < activeFrames.length; ++f )
+      try
       {
-         dwtOperationBlock.groupDescription = groupName + " | Exporting calibrated frame "
-            + ( f + 1 ) + "/" + activeFrames.length;
+         for ( let f = 0; f < activeFrames.length; ++f )
+         {
+            dwtOperationBlock.groupDescription = groupName + " | Exporting calibrated frame "
+               + ( f + 1 ) + "/" + activeFrames.length;
+            if ( dwtInterruptionRequested() )
+               return OperationBlockStatus.CANCELED;
+            let frame = activeFrames[ f ];
+            let source = dwtSourceForFrame( frame );
+            let stem = sanitizeDwtName( File.extractName( source ) );
+            let rasterFile = groupDirectory + "/" + f + "-" + stem + ".f32le";
+            if ( !writeCalibratedFloat32( source, rasterFile, width, height ) )
+            {
+               console.warningln( "** Warning: cannot export frame as a matching single-channel raster: " + source );
+               continue;
+            }
+            let descriptor = frame.descriptor || {};
+            let processed = frame.fileItem.processed[ frame.associatedID ] || {};
+            let solver = frame.fileItem.solverParams || {};
+            let timestamp = solver.timestamp || solver.observationTimestamp;
+            let xdrz = cfg.useXdrzSeeds && frame.drizzleFile ? frame.drizzleFile : null;
+            prepareRequest.frames.push( {
+               enabled: true,
+               source: source,
+               registered: processed[ BPP.FrameProcessingStep.REGISTRATION ] || null,
+               xdrz: xdrz,
+               has_xdrz: xdrz != null,
+               fwhm: isFinite( descriptor.FWHM ) ? descriptor.FWHM : null,
+               noise: isFinite( descriptor.noise ) ? descriptor.noise : null,
+               signal: isFinite( descriptor.PSFSignalWeight ) ? descriptor.PSFSignalWeight : null,
+               exposure: isFinite( frame.exposureTime ) ? frame.exposureTime : null,
+               observation_timestamp_ms: Number.isSafeInteger( timestamp ) && timestamp > 0 ? timestamp : null,
+               raster: rasterFile,
+               background: isFinite( descriptor.median ) ? descriptor.median : null
+            } );
+         }
          if ( dwtInterruptionRequested() )
             return OperationBlockStatus.CANCELED;
-         let frame = activeFrames[ f ];
-         let source = dwtSourceForFrame( frame );
-         let stem = sanitizeDwtName( File.extractName( source ) );
-         let rasterFile = groupDirectory + "/" + f + "-" + stem + ".f32le";
-         if ( !writeCalibratedFloat32( source, rasterFile, width, height ) )
+         let requestFile = groupDirectory + "/wbpp-request.json";
+         File.writeTextFile( requestFile, JSON.stringify( prepareRequest, null, 2 ) );
+         cfg.requestFile = requestFile;
+         if ( prepareRequest.frames.length == 0 )
          {
-            console.warningln( "** Warning: cannot export frame as a matching single-channel raster: " + source );
+            console.warningln( "** Warning: no calibrated frames were exported for DWT-Drizzle group " + groupName + "." );
             continue;
          }
-         let descriptor = frame.descriptor || {};
-         let processed = frame.fileItem.processed[ frame.associatedID ] || {};
-         let solver = frame.fileItem.solverParams || {};
-         let timestamp = solver.timestamp || solver.observationTimestamp;
-         let xdrz = cfg.useXdrzSeeds && frame.drizzleFile ? frame.drizzleFile : null;
-         prepareRequest.frames.push( {
-            enabled: true,
-            source: source,
-            registered: processed[ BPP.FrameProcessingStep.REGISTRATION ] || null,
-            xdrz: xdrz,
-            has_xdrz: xdrz != null,
-            fwhm: isFinite( descriptor.FWHM ) ? descriptor.FWHM : null,
-            noise: isFinite( descriptor.noise ) ? descriptor.noise : null,
-            signal: isFinite( descriptor.PSFSignalWeight ) ? descriptor.PSFSignalWeight : null,
-            exposure: isFinite( frame.exposureTime ) ? frame.exposureTime : null,
-            observation_timestamp_ms: Number.isSafeInteger( timestamp ) && timestamp > 0 ? timestamp : null,
-            raster: rasterFile,
-            background: isFinite( descriptor.median ) ? descriptor.median : null
-         } );
+         let groupResult = executeDwtGroup(
+            env, requestInterruption, cfg, requestFile, groupDirectory, groupName, groupSuffix, group );
+         let groupStatus = groupResult != null && typeof groupResult.status != "undefined"
+            ? groupResult.status
+            : groupResult;
+         if ( groupResult == null || groupStatus == OperationBlockStatus.FAILED )
+            this.statusMessage = "DWT-Drizzle failed for " + groupName;
+         if ( groupStatus != OperationBlockStatus.DONE )
+            return typeof groupStatus == "number" ? groupStatus : OperationBlockStatus.FAILED;
+         completed++;
+         if ( groupResult != null && groupResult.autocropProduct != null )
+            autocropProducts.push( groupResult.autocropProduct );
       }
-      if ( dwtInterruptionRequested() )
-         return OperationBlockStatus.CANCELED;
-      let requestFile = groupDirectory + "/wbpp-request.json";
-      File.writeTextFile( requestFile, JSON.stringify( prepareRequest, null, 2 ) );
-      cfg.requestFile = requestFile;
-      if ( prepareRequest.frames.length == 0 )
+      finally
       {
-         console.warningln( "** Warning: no calibrated frames were exported for DWT-Drizzle group " + groupName + "." );
-         continue;
+         cleanupDwtRasterFiles( groupDirectory );
       }
-      let status = executeDwtGroup( env, requestInterruption, cfg, requestFile, groupDirectory, groupName );
-      if ( status == OperationBlockStatus.FAILED )
-         this.statusMessage = "DWT-Drizzle failed for " + groupName;
-      if ( status != OperationBlockStatus.DONE )
-         return status;
-      completed++;
    }
 
    if ( completed == 0 )
@@ -145,6 +166,16 @@ dwtOperationBlock._run = function( env, requestInterruption )
       env.params.processLogger.addWarning( "No DWT-Drizzle light groups were processed." );
       this.hasWarnings = true;
    }
+   let autocropStatus = saveDwtAutocropProducts( env, requestInterruption, autocropProducts );
+   if ( autocropStatus != OperationBlockStatus.DONE )
+   {
+      this.statusMessage = autocropStatus == OperationBlockStatus.CANCELED
+         ? "DWT-Drizzle autocrop canceled"
+         : "DWT-Drizzle autocrop failed";
+      return autocropStatus;
+   }
+   if ( cfg.autoUpdate )
+      runDwtUpdatePhase( env, "Apply" );
    this.statusMessage = completed + " light group(s) integrated";
    console.noteln( "* DWT-Drizzle handoff complete: " + completed + " group(s)." );
    console.flush();
@@ -231,8 +262,9 @@ function estimateDwtDiskSpace( cfg )
       let inputBytes = size.width * size.height * 4 * count;
       // Use the nominal canvas with a one-pixel margin on each side.
       let outputPixels = Math.ceil( ( size.width + 2 ) * scale ) * Math.ceil( ( size.height + 2 ) * scale );
-      // Three 4-byte output rasters and one float32 XISF master.
-      bytes += inputBytes + outputPixels * 16;
+      // Input frames, three temporary 4-byte output rasters, the full master,
+      // the autocrop master and their embedded crop mask.
+      bytes += inputBytes + outputPixels * 28;
    }
    return Math.min( bytes, Number.MAX_SAFE_INTEGER );
 }
@@ -283,7 +315,8 @@ function makeDwtRequest( engine, outputDirectory, width, height, config )
    };
 }
 
-function executeDwtGroup( env, requestInterruption, cfg, requestFile, groupDirectory, groupName )
+function executeDwtGroup(
+   env, requestInterruption, cfg, requestFile, groupDirectory, groupName, groupSuffix, group )
 {
    console.noteln( "* DWT-Drizzle: " + groupName );
    if ( !File.exists( cfg.executable ) )
@@ -373,27 +406,378 @@ function executeDwtGroup( env, requestInterruption, cfg, requestFile, groupDirec
       return OperationBlockStatus.CANCELED;
    }
    outputWindow.mainView.id = "DWT_" + groupName.replace( /[^A-Za-z0-9_]/g, "_" );
-   let outputPath = groupDirectory + "/master_dwt_" + groupName + ".xisf";
-   dwtOperationBlock.groupDescription = groupName + " | Saving master XISF";
-   console.noteln( "* DWT-Drizzle saving master XISF for " + groupName );
+   let masterDirectory = engine.outputDirectory + "/master";
+   ensureDwtDirectory( masterDirectory );
+   let outputBase = "master_dwt_" + groupName + "~" + groupSuffix;
+   let outputPath = masterDirectory + "/" + outputBase + ".xisf";
+   let autoCropPath = File.appendToName( outputPath, "_autocrop" );
+   let transactionId = String( Date.now() ) + "-" + String( Math.floor( Math.random() * 1000000000 ) );
+   let temporaryMasterPath = masterDirectory + "/"
+      + outputBase + ".dwt-new-" + transactionId + ".xisf";
+   dwtOperationBlock.groupDescription = groupName + " | Staging full master XISF";
+   console.noteln( "* DWT-Drizzle staging full master XISF for " + groupName );
    console.flush();
-   let saved = outputWindow.saveAs( outputPath, false, false, true, false );
-   outputWindow.forceClose();
+   let saved = outputWindow.saveAs( temporaryMasterPath, false, false, true, false );
    if ( !saved )
    {
-      env.params.processLogger.addError( "DWT-Drizzle could not save " + outputPath );
+      outputWindow.forceClose();
+      env.params.processLogger.addError( "DWT-Drizzle could not stage " + outputPath );
       requestInterruption();
       return OperationBlockStatus.FAILED;
    }
-   console.noteln( "  output: <raw>" + outputPath + "</raw>" );
-   env.params.processLogger.addSuccess( "DWT-Drizzle PWS generated", outputPath );
+   console.noteln( "  staged output: <raw>" + temporaryMasterPath + "</raw>" );
+
+   let autocropMask = null;
+   if ( cfg.autoCrop )
+   {
+      dwtOperationBlock.groupDescription = groupName + " | Building autocrop coverage mask";
+      console.noteln( "* DWT-Drizzle building autocrop coverage mask for " + groupName );
+      console.flush();
+      autocropMask = makeDwtAutocropMask(
+         String( resultJson.output_coverage ),
+         outputWidth,
+         outputHeight,
+         cfg.autoCropCoverage );
+      if ( autocropMask == null )
+      {
+         outputWindow.forceClose();
+         if ( File.exists( temporaryMasterPath ) )
+            File.remove( temporaryMasterPath );
+         let message = "DWT-Drizzle could not build an autocrop coverage mask for " + groupName + ".";
+         console.criticalln( "** Error: " + message );
+         env.params.processLogger.addError( message );
+         requestInterruption();
+         return OperationBlockStatus.FAILED;
+      }
+      console.noteln( "* DWT-Drizzle autocrop mask threshold "
+         + autocropMask.threshold + " of " + autocropMask.maxCoverage
+         + " covered frames for " + groupName );
+   }
+   outputWindow.forceClose();
+
+   if ( autocropMask == null )
+   {
+      try
+      {
+         commitDwtOutputPair(
+            temporaryMasterPath, outputPath, null, autoCropPath );
+      }
+      catch ( error )
+      {
+         let message = "DWT-Drizzle could not commit the full master for " + groupName
+            + ": " + ( error.message || String( error ) );
+         console.criticalln( "** Error: " + message );
+         env.params.processLogger.addError( message );
+         requestInterruption();
+         return OperationBlockStatus.FAILED;
+      }
+      console.noteln( "  output: <raw>" + outputPath + "</raw>" );
+      env.params.processLogger.addSuccess( "DWT-Drizzle PWS generated", outputPath );
+   }
+
+   cleanupDwtRasterFiles( groupDirectory );
+   resultJson.dwt_master = outputPath;
+   resultJson.dwt_master_status = autocropMask == null ? "committed" : "pending";
+   resultJson.dwt_autocrop = null;
+   resultJson.dwt_autocrop_status = autocropMask == null ? "disabled" : "pending";
+   resultJson.dwt_crop_rect = null;
+   resultJson.dwt_autocrop_mask = autocropMask == null ? null : {
+      coverage_fraction: autocropMask.coverageFraction,
+      coverage_threshold: autocropMask.threshold,
+      coverage_maximum: autocropMask.maxCoverage
+   };
+   resultJson.dwt_raster_files_cleaned = true;
+   try
+   {
+      File.writeTextFile( resultFile, JSON.stringify( resultJson, null, 2 ) + "\n" );
+   }
+   catch ( error )
+   {
+      console.warningln( "** Warning: cannot update DWT result metadata in <raw>"
+         + resultFile + "</raw>: " + ( error.message || String( error ) ) );
+   }
+
+   if ( autocropMask == null && group && typeof group.setMasterFileName == "function" )
+   {
+      let masterType = cfg.drizzleEnabled ? BPP.MasterType.DRIZZLE : BPP.MasterType.MASTER_LIGHT;
+      group.setMasterFileName( outputPath, masterType, BPP.MasterVariant.REGULAR );
+   }
+   let autocropProduct = null;
+   if ( autocropMask != null )
+   {
+      autocropProduct = {
+         groupName: groupName,
+         group: group,
+         referenceKey: group && group.__reference_frame__
+            ? String( group.__reference_frame__ )
+            : "group:" + ( group ? group.id : groupName ),
+         masterPath: outputPath,
+         autocropPath: autoCropPath,
+         outputWidth: outputWidth,
+         outputHeight: outputHeight,
+         coverageMask: autocropMask,
+         temporaryMasterPath: temporaryMasterPath,
+         resultFile: resultFile,
+         resultJson: resultJson,
+         masterType: cfg.drizzleEnabled ? BPP.MasterType.DRIZZLE : BPP.MasterType.MASTER_LIGHT
+      };
+   }
+   return {
+      status: OperationBlockStatus.DONE,
+      autocropProduct: autocropProduct
+   };
+}
+
+function saveDwtAutocropProducts( env, requestInterruption, products )
+{
+   if ( products.length == 0 )
+      return OperationBlockStatus.DONE;
+
+   let groups = {};
+   for ( let product of products )
+   {
+      let key = dwtPathKey( product.referenceKey );
+      if ( !( key in groups ) )
+         groups[ key ] = [];
+      groups[ key ].push( product );
+   }
+
+   let saved = 0;
+   let failed = 0;
+   for ( let key of Object.keys( groups ) )
+   {
+      if ( dwtInterruptionRequested() )
+         return OperationBlockStatus.CANCELED;
+      let referenceProducts = groups[ key ];
+      let outputWidth = referenceProducts[ 0 ].outputWidth;
+      let outputHeight = referenceProducts[ 0 ].outputHeight;
+      let commonMask = new Uint8Array( referenceProducts[ 0 ].coverageMask.bits.length );
+      commonMask.set( referenceProducts[ 0 ].coverageMask.bits );
+      let dimensionsMatch = true;
+      for ( let i = 1; i < referenceProducts.length; ++i )
+      {
+         let product = referenceProducts[ i ];
+         if ( product.outputWidth != outputWidth || product.outputHeight != outputHeight
+            || product.coverageMask.bits.length != commonMask.length )
+         {
+            dimensionsMatch = false;
+            break;
+         }
+         for ( let byteIndex = 0; byteIndex < commonMask.length; ++byteIndex )
+            commonMask[ byteIndex ] &= product.coverageMask.bits[ byteIndex ];
+      }
+      if ( !dimensionsMatch )
+      {
+         let message = "DWT-Drizzle cannot build a common autocrop mask because channel dimensions differ for reference "
+            + referenceProducts[ 0 ].referenceKey + ".";
+         console.warningln( "** Warning: " + message );
+         env.params.processLogger.addWarning( message );
+         failed += referenceProducts.length;
+         continue;
+      }
+      let common = findDwtLargestCoverageRectangle( commonMask, outputWidth, outputHeight );
+      if ( common == null )
+      {
+         let message = "DWT-Drizzle common autocrop mask is empty for reference "
+            + referenceProducts[ 0 ].referenceKey + ".";
+         console.warningln( "** Warning: " + message );
+         env.params.processLogger.addWarning( message );
+         failed += referenceProducts.length;
+         continue;
+      }
+      let cropText = "(" + common.x0 + "," + common.y0 + ")x("
+         + common.x1 + "," + common.y1 + ")";
+      console.noteln( "* DWT-Drizzle applying common channel-overlap autocrop region "
+         + cropText + " to " + referenceProducts.length + " master(s)." );
+
+      for ( let product of referenceProducts )
+      {
+         if ( dwtInterruptionRequested() )
+            return OperationBlockStatus.CANCELED;
+         let window = null;
+         let cropMaskWindow = null;
+         try
+         {
+            let windows = ImageWindow.open( product.temporaryMasterPath );
+            if ( windows == null || windows.length == 0 || windows[ 0 ].isNull )
+               throw new Error( "Cannot open " + product.temporaryMasterPath );
+            window = windows[ 0 ];
+            for ( let i = 1; i < windows.length; ++i )
+               windows[ i ].forceClose();
+            dwtOperationBlock.groupDescription = product.groupName + " | Saving autocrop XISF";
+            cropMaskWindow = makeDwtCropMaskWindow(
+               product.outputWidth, product.outputHeight, common );
+            window.mainView.beginProcess();
+            window.mainView.image.cropTo( common.x0, common.y0, common.x1, common.y1 );
+            window.mainView.endProcess();
+            let keywordName = BPP.Keywords && BPP.Keywords.AUTOCROP
+               ? BPP.Keywords.AUTOCROP
+               : "WBPPCROP";
+            window.keywords = ( window.keywords || [] ).concat(
+               new FITSKeyword( keywordName, cropText, "DWT-Drizzle Autocrop" ) );
+            let transactionId = String( Date.now() ) + "-"
+               + String( Math.floor( Math.random() * 1000000000 ) );
+            let temporaryAutocropPath = File.appendToName( product.autocropPath,
+               ".dwt-new-" + transactionId );
+            engine.imageProcessor.writeImage(
+               temporaryAutocropPath,
+               [ window, cropMaskWindow ],
+               [ "integration_autocrop", "crop_mask" ] );
+            commitDwtOutputPair(
+               product.temporaryMasterPath,
+               product.masterPath,
+               temporaryAutocropPath,
+               product.autocropPath );
+
+            product.resultJson.dwt_autocrop = product.autocropPath;
+            product.resultJson.dwt_autocrop_status = "saved";
+            product.resultJson.dwt_master_status = "committed";
+            product.resultJson.dwt_crop_rect = {
+               x0: common.x0,
+               y0: common.y0,
+               x1: common.x1,
+               y1: common.y1,
+               scope: "all-channel-overlap",
+               channel_count: referenceProducts.length,
+               coverage_fraction: product.coverageMask.coverageFraction,
+               coverage_threshold: product.coverageMask.threshold,
+               coverage_maximum: product.coverageMask.maxCoverage
+            };
+            File.writeTextFile(
+               product.resultFile, JSON.stringify( product.resultJson, null, 2 ) + "\n" );
+            if ( product.group && typeof product.group.setMasterFileName == "function" )
+            {
+               product.group.setMasterFileName(
+                  product.masterPath, product.masterType, BPP.MasterVariant.REGULAR );
+               product.group.setMasterFileName(
+                  product.autocropPath, product.masterType, BPP.MasterVariant.CROPPED );
+            }
+            console.noteln( "  autocrop output: <raw>" + product.autocropPath + "</raw>" );
+            env.params.processLogger.addSuccess(
+               "DWT-Drizzle autocrop generated", product.autocropPath );
+            ++saved;
+         }
+         catch ( error )
+         {
+            let message = "DWT-Drizzle could not save autocrop XISF for "
+               + product.groupName + ": " + ( error.message || String( error ) );
+            console.warningln( "** Warning: " + message );
+            env.params.processLogger.addWarning( message );
+            ++failed;
+         }
+         finally
+         {
+            if ( window != null )
+               window.forceClose();
+            if ( cropMaskWindow != null )
+               cropMaskWindow.forceClose();
+         }
+      }
+   }
+
+   console.noteln( "* DWT-Drizzle autocrop products saved: " + saved
+      + ", failed: " + failed );
+   if ( failed > 0 )
+   {
+      requestInterruption();
+      return OperationBlockStatus.FAILED;
+   }
    return OperationBlockStatus.DONE;
+}
+
+function commitDwtOutputPair( masterSource, masterTarget, autocropSource, autocropTarget )
+{
+   let transactionId = String( Date.now() ) + "-"
+      + String( Math.floor( Math.random() * 1000000000 ) );
+   let masterBackup = masterTarget + ".dwt-old-" + transactionId;
+   let autocropBackup = autocropTarget + ".dwt-old-" + transactionId;
+   let markerPath = masterTarget + ".dwt-transaction.json";
+   let masterBacked = false;
+   let autocropBacked = false;
+   let masterCommitted = false;
+   let autocropCommitted = false;
+   let cleanupFailed = false;
+   try
+   {
+      File.writeTextFile( markerPath, JSON.stringify( {
+         schema: 1,
+         masterSource: masterSource,
+         masterTarget: masterTarget,
+         autocropSource: autocropSource,
+         autocropTarget: autocropTarget,
+         masterBackup: masterBackup,
+         autocropBackup: autocropBackup,
+         expectAutocrop: autocropSource != null
+      }, null, 2 ) + "\n" );
+      if ( File.exists( masterTarget ) )
+      {
+         File.move( masterTarget, masterBackup );
+         masterBacked = true;
+      }
+      if ( File.exists( autocropTarget ) )
+      {
+         File.move( autocropTarget, autocropBackup );
+         autocropBacked = true;
+      }
+      File.move( masterSource, masterTarget );
+      masterCommitted = true;
+      if ( autocropSource != null )
+      {
+         File.move( autocropSource, autocropTarget );
+         autocropCommitted = true;
+      }
+   }
+   catch ( error )
+   {
+      if ( masterCommitted && File.exists( masterTarget ) )
+         File.remove( masterTarget );
+      if ( autocropCommitted && File.exists( autocropTarget ) )
+         File.remove( autocropTarget );
+      if ( masterBacked && File.exists( masterBackup ) )
+         File.move( masterBackup, masterTarget );
+      if ( autocropBacked && File.exists( autocropBackup ) )
+         File.move( autocropBackup, autocropTarget );
+      if ( File.exists( masterSource ) )
+         File.remove( masterSource );
+      if ( autocropSource != null && File.exists( autocropSource ) )
+         File.remove( autocropSource );
+      if ( File.exists( markerPath ) )
+         File.remove( markerPath );
+      throw error;
+   }
+   if ( masterBacked && File.exists( masterBackup ) )
+   {
+      try
+      {
+         File.remove( masterBackup );
+      }
+      catch ( error )
+      {
+         cleanupFailed = true;
+         console.warningln( "** Warning: cannot remove output backup <raw>"
+            + masterBackup + "</raw>." );
+      }
+   }
+   if ( autocropBacked && File.exists( autocropBackup ) )
+   {
+      try
+      {
+         File.remove( autocropBackup );
+      }
+      catch ( error )
+      {
+         cleanupFailed = true;
+         console.warningln( "** Warning: cannot remove output backup <raw>"
+            + autocropBackup + "</raw>." );
+      }
+   }
+   if ( !cleanupFailed && File.exists( markerPath ) )
+      File.remove( markerPath );
 }
 
 function readDwtConfiguration( engine, strictProject, reportWarnings = true )
 {
-   let scriptPath = engine.pipelineBuilderScriptFile;
-   let scriptDirectory = File.extractDrive( scriptPath ) + File.extractDirectory( scriptPath );
+   let scriptDirectory = dwtBuilderDirectory;
    let prefix = scriptDirectory.length > 0 ? scriptDirectory + "/" : "";
    let executableName = CoreApplication.platform == "Windows" ? "dwt-backend.exe" : "dwt-backend";
    let config = {
@@ -404,6 +788,8 @@ function readDwtConfiguration( engine, strictProject, reportWarnings = true )
       autoRejectFrames: true,
       fieldCorrection: true,
       drizzleEnabled: true,
+      autoCrop: true,
+      autoUpdate: true,
       rFieldMode: "max"
    };
    for ( let field of dwtNumericSettings() )
@@ -477,6 +863,10 @@ function applyDwtConfiguration( config, parsed )
       config.fieldCorrection = parsed.fieldCorrection;
    if ( typeof parsed.drizzleEnabled == "boolean" )
       config.drizzleEnabled = parsed.drizzleEnabled;
+   if ( typeof parsed.autoCrop == "boolean" )
+      config.autoCrop = parsed.autoCrop;
+   if ( typeof parsed.autoUpdate == "boolean" )
+      config.autoUpdate = parsed.autoUpdate;
    if ( Array.isArray( parsed.excludeFrames ) )
       config.excludeFrames = parsed.excludeFrames.filter( path => typeof path == "string" && path.trim().length > 0 );
    if ( [ "max", "band", "ctn" ].indexOf( parsed.rFieldMode ) >= 0 )
@@ -508,6 +898,9 @@ function dwtNumericSettings()
          hint: "Reject frames above this FWHM. Zero disables the limit." },
       { page: "Stack", key: "referenceFrames", label: "Reference frames", initial: 0,
          valid: v => Number.isInteger( v ) && v >= 0 && v <= 64, hint: "Enter 0 to 64. Zero uses up to eight sharp frames." },
+      { page: "Stack", key: "autoCropCoverage", label: "Minimum frame coverage", initial: 0,
+         valid: v => v >= 0 && v <= 1,
+         hint: "Zero includes every pixel with valid data. Higher values exclude partially covered edges before DWT intersects all channel masks and chooses the largest common rectangle." },
       { page: "PWS", key: "snrExponent", label: "SNR exponent B", initial: 2, valid: v => v >= 0,
          hint: "Enter 0 or greater." },
       { page: "PWS", key: "snrClip", label: "SNR weight clip", initial: 3, valid: v => v >= 0,
@@ -600,7 +993,7 @@ function findDwtInsertionIndex()
 function dwtInterruptionRequested()
 {
    CoreApplication.processEvents();
-   return engine.operationQueue.interruptionRequested;
+   return engine.operationQueue ? engine.operationQueue.interruptionRequested : false;
 }
 
 function runExternalProcess( executable, args, onProgress )
@@ -659,7 +1052,7 @@ function runExternalProcess( executable, args, onProgress )
       while ( process.isStarting || process.isRunning )
          if ( dwtInterruptionRequested() )
             return { canceled: true };
-      if ( engine.operationQueue.interruptionRequested )
+      if ( engine.operationQueue && engine.operationQueue.interruptionRequested )
          return { canceled: true };
       readStdout( String( process.stdout ), true );
       readStderr( String( process.stderr ), true );
@@ -667,7 +1060,7 @@ function runExternalProcess( executable, args, onProgress )
    }
    catch ( error )
    {
-      if ( engine.operationQueue.interruptionRequested )
+      if ( engine.operationQueue && engine.operationQueue.interruptionRequested )
          return { canceled: true };
       return { ok: false, stdout: stdout, stderr: stderr + error.message };
    }
@@ -723,4 +1116,498 @@ function readFloat32Window( sourcePath, width, height )
    window.mainView.endProcess();
    window.show();
    return window;
+}
+
+function makeDwtAutocropMask( coveragePath, width, height, coverageFraction )
+{
+   if ( !File.exists( coveragePath ) )
+      return null;
+   let file = File.openFileForReading( coveragePath );
+   let coverage = file.read( DataType.Uint32Array, width * height );
+   file.close();
+   if ( coverage == null || coverage.length != width * height )
+      return null;
+
+   let maxCoverage = 0;
+   for ( let i = 0; i < coverage.length; ++i )
+      if ( coverage[ i ] > maxCoverage )
+         maxCoverage = coverage[ i ];
+   if ( maxCoverage == 0 )
+      return null;
+
+   let fraction = Number( coverageFraction );
+   if ( !Number.isFinite( fraction ) )
+      fraction = 0;
+   fraction = Math.min( 1, Math.max( 0, fraction ) );
+   let threshold = Math.max( 1, Math.ceil( maxCoverage * fraction ) );
+   let bits = new Uint8Array( Math.ceil( coverage.length / 8 ) );
+   for ( let i = 0; i < coverage.length; ++i )
+      if ( coverage[ i ] >= threshold )
+         bits[ i >> 3 ] |= 1 << ( i & 7 );
+   fillDwtMaskGaps( bits, width, height, 9 );
+   return {
+      bits: bits,
+      width: width,
+      height: height,
+      threshold: threshold,
+      maxCoverage: maxCoverage,
+      coverageFraction: fraction
+   };
+}
+
+function fillDwtMaskGaps( bits, width, height, maxGap )
+{
+   let outside = markDwtMaskOutside( bits, width, height );
+   let limit = Math.max( 1, Math.floor( maxGap ) );
+   let horizontalGaps = new Uint8Array( bits.length );
+   for ( let y = 0; y < height; ++y )
+   {
+      let rowOffset = y * width;
+      let runStart = -1;
+      for ( let x = 0; x <= width; ++x )
+      {
+         let index = rowOffset + x;
+         let valid = x < width && ( bits[ index >> 3 ] & ( 1 << ( index & 7 ) ) );
+         if ( !valid )
+         {
+            if ( runStart < 0 )
+               runStart = x;
+            continue;
+         }
+         if ( runStart > 0 && x < width && x - runStart <= limit )
+            for ( let fill = runStart; fill < x; ++fill )
+            {
+               let fillIndex = rowOffset + fill;
+               horizontalGaps[ fillIndex >> 3 ] |= 1 << ( fillIndex & 7 );
+            }
+         runStart = -1;
+      }
+   }
+
+   let verticalGaps = new Uint8Array( bits.length );
+   let runStarts = new Int32Array( width );
+   runStarts.fill( -1 );
+   for ( let y = 0; y <= height; ++y )
+   {
+      let rowOffset = y * width;
+      for ( let x = 0; x < width; ++x )
+      {
+         let index = rowOffset + x;
+         let valid = y < height && ( bits[ index >> 3 ] & ( 1 << ( index & 7 ) ) );
+         if ( !valid )
+         {
+            if ( runStarts[ x ] < 0 )
+               runStarts[ x ] = y;
+            continue;
+         }
+         let start = runStarts[ x ];
+         if ( start > 0 && y < height && y - start <= limit )
+            for ( let fill = start; fill < y; ++fill )
+            {
+               let fillIndex = fill * width + x;
+               verticalGaps[ fillIndex >> 3 ] |= 1 << ( fillIndex & 7 );
+            }
+         runStarts[ x ] = -1;
+      }
+   }
+   for ( let i = 0; i < bits.length; ++i )
+      bits[ i ] |= horizontalGaps[ i ] & verticalGaps[ i ] & ~outside[ i ];
+}
+
+function markDwtMaskOutside( bits, width, height )
+{
+   let outside = new Uint8Array( bits.length );
+   let stackX = [];
+   let stackY = [];
+
+   function invalid( x, y )
+   {
+      let index = y * width + x;
+      return !( bits[ index >> 3 ] & ( 1 << ( index & 7 ) ) );
+   }
+
+   function alreadyOutside( x, y )
+   {
+      let index = y * width + x;
+      return !!( outside[ index >> 3 ] & ( 1 << ( index & 7 ) ) );
+   }
+
+   function seed( x, y )
+   {
+      if ( x < 0 || x >= width || y < 0 || y >= height
+         || !invalid( x, y ) || alreadyOutside( x, y ) )
+         return;
+      let left = x;
+      let right = x;
+      while ( left > 0 && invalid( left - 1, y ) )
+         --left;
+      while ( right + 1 < width && invalid( right + 1, y ) )
+         ++right;
+      for ( let fill = left; fill <= right; ++fill )
+      {
+         let index = y * width + fill;
+         outside[ index >> 3 ] |= 1 << ( index & 7 );
+      }
+      for ( let adjacentY of [ y - 1, y + 1 ] )
+      {
+         if ( adjacentY < 0 || adjacentY >= height )
+            continue;
+         let inRun = false;
+         for ( let adjacentX = left; adjacentX <= right; ++adjacentX )
+         {
+            let candidate = invalid( adjacentX, adjacentY )
+               && !alreadyOutside( adjacentX, adjacentY );
+            if ( candidate && !inRun )
+            {
+               stackX.push( adjacentX );
+               stackY.push( adjacentY );
+            }
+            inRun = candidate;
+         }
+      }
+   }
+
+   for ( let x = 0; x < width; ++x )
+   {
+      seed( x, 0 );
+      seed( x, height - 1 );
+   }
+   for ( let y = 0; y < height; ++y )
+   {
+      seed( 0, y );
+      seed( width - 1, y );
+   }
+   while ( stackX.length > 0 )
+   {
+      let y = stackY.pop();
+      let x = stackX.pop();
+      seed( x, y );
+   }
+   return outside;
+}
+
+function findDwtLargestCoverageRectangle( bits, width, height )
+{
+   let columnHeights = new Uint32Array( width );
+   let stackStarts = new Uint32Array( width + 1 );
+   let stackHeights = new Uint32Array( width + 1 );
+   let bestArea = 0;
+   let best = null;
+
+   for ( let y = 0; y < height; ++y )
+   {
+      let rowOffset = y * width;
+      for ( let x = 0; x < width; ++x )
+      {
+         let index = rowOffset + x;
+         if ( bits[ index >> 3 ] & ( 1 << ( index & 7 ) ) )
+            ++columnHeights[ x ];
+         else
+            columnHeights[ x ] = 0;
+      }
+
+      let stackSize = 0;
+      for ( let x = 0; x <= width; ++x )
+      {
+         let current = x < width ? columnHeights[ x ] : 0;
+         let start = x;
+         while ( stackSize > 0 && stackHeights[ stackSize - 1 ] >= current )
+         {
+            --stackSize;
+            let heightValue = stackHeights[ stackSize ];
+            let startValue = stackStarts[ stackSize ];
+            let area = heightValue * ( x - startValue );
+            if ( area > bestArea )
+            {
+               bestArea = area;
+               best = {
+                  x0: startValue,
+                  y0: y - heightValue + 1,
+                  x1: x,
+                  y1: y + 1
+               };
+            }
+            start = startValue;
+         }
+         if ( current > 0 )
+         {
+            stackStarts[ stackSize ] = start;
+            stackHeights[ stackSize ] = current;
+            ++stackSize;
+         }
+      }
+   }
+
+   if ( best == null || bestArea == 0 )
+      return null;
+   return best;
+}
+
+function makeDwtCropMaskWindow( width, height, cropRect )
+{
+   let window = new ImageWindow( width, height, 1, 8, false, false, "crop_mask" );
+   window.mainView.beginProcess( UndoFlag.NoSwapFile );
+   let pixels = new Uint8Array( window.mainView.image.pixelData() );
+   pixels.fill( 0 );
+   for ( let y = cropRect.y0; y < cropRect.y1; ++y )
+   {
+      pixels[ y * width + cropRect.x0 ] = 255;
+      pixels[ y * width + cropRect.x1 - 1 ] = 255;
+   }
+   for ( let x = cropRect.x0; x < cropRect.x1; ++x )
+   {
+      pixels[ cropRect.y0 * width + x ] = 255;
+      pixels[ ( cropRect.y1 - 1 ) * width + x ] = 255;
+   }
+   window.mainView.endProcess();
+   return window;
+}
+
+function cleanupDwtRasterFiles( groupDirectory )
+{
+   if ( !File.directoryExists( groupDirectory ) )
+      return;
+   let files = [];
+   try
+   {
+      files = files.concat( File.searchDirectory( groupDirectory + "/*.f32le", false ) );
+      files = files.concat( File.searchDirectory( groupDirectory + "/*.u32le", false ) );
+   }
+   catch ( error )
+   {
+      console.warningln( "** Warning: cannot enumerate DWT raster files in "
+         + groupDirectory + ": " + ( error.message || String( error ) ) );
+      return;
+   }
+   for ( let path of files )
+   {
+      try
+      {
+         if ( File.exists( path ) )
+            File.remove( path );
+      }
+      catch ( error )
+      {
+         console.warningln( "** Warning: cannot remove DWT raster file <raw>"
+            + path + "</raw>: " + ( error.message || String( error ) ) );
+      }
+   }
+}
+
+function recoverDwtStagedProducts( masterDirectory )
+{
+   if ( !File.directoryExists( masterDirectory ) )
+      return;
+   let markers = [];
+   let staged = [];
+   let backups = [];
+   try
+   {
+      markers = File.searchDirectory( masterDirectory + "/*.dwt-transaction.json", false );
+      staged = File.searchDirectory( masterDirectory + "/*.dwt-new-*", false );
+      backups = File.searchDirectory( masterDirectory + "/*.dwt-old-*", false );
+   }
+   catch ( error )
+   {
+      console.warningln( "** Warning: cannot inspect DWT staged products in "
+         + masterDirectory + ": " + ( error.message || String( error ) ) );
+      return;
+   }
+   for ( let marker of markers )
+      recoverDwtOutputTransaction( marker );
+   for ( let path of staged )
+   {
+      try
+      {
+         if ( File.exists( path ) )
+            File.remove( path );
+      }
+      catch ( error )
+      {
+         console.warningln( "** Warning: cannot remove staged DWT product <raw>"
+            + path + "</raw>." );
+      }
+   }
+   for ( let backup of backups )
+   {
+      if ( !File.exists( backup ) )
+         continue;
+      let marker = backup.lastIndexOf( ".dwt-old-" );
+      if ( marker < 0 )
+         continue;
+      let target = backup.substring( 0, marker );
+      try
+      {
+         if ( File.exists( target ) )
+            File.remove( backup );
+         else
+            File.move( backup, target );
+      }
+      catch ( error )
+      {
+         console.warningln( "** Warning: cannot recover DWT output backup <raw>"
+            + backup + "</raw>." );
+      }
+   }
+}
+
+function recoverDwtOutputTransaction( markerPath )
+{
+   let transaction;
+   try
+   {
+      transaction = JSON.parse( File.readTextFile( markerPath ) );
+   }
+   catch ( error )
+   {
+      console.warningln( "** Warning: cannot read DWT output transaction <raw>"
+         + markerPath + "</raw>." );
+      return;
+   }
+   try
+   {
+      let masterMoved = !File.exists( transaction.masterSource )
+         && File.exists( transaction.masterTarget );
+      let autocropMoved = !transaction.expectAutocrop
+         || ( transaction.autocropSource != null
+            && !File.exists( transaction.autocropSource )
+            && File.exists( transaction.autocropTarget ) );
+      let complete = masterMoved && autocropMoved;
+      if ( !complete )
+      {
+         if ( !File.exists( transaction.masterSource )
+            && File.exists( transaction.masterTarget ) )
+            File.remove( transaction.masterTarget );
+         if ( transaction.expectAutocrop && transaction.autocropSource != null
+            && !File.exists( transaction.autocropSource )
+            && File.exists( transaction.autocropTarget ) )
+            File.remove( transaction.autocropTarget );
+         if ( File.exists( transaction.masterBackup ) )
+            File.move( transaction.masterBackup, transaction.masterTarget );
+         if ( File.exists( transaction.autocropBackup ) )
+            File.move( transaction.autocropBackup, transaction.autocropTarget );
+      }
+      if ( File.exists( transaction.masterBackup ) )
+         File.remove( transaction.masterBackup );
+      if ( File.exists( transaction.autocropBackup ) )
+         File.remove( transaction.autocropBackup );
+      if ( File.exists( transaction.masterSource ) )
+         File.remove( transaction.masterSource );
+      if ( transaction.autocropSource != null
+         && File.exists( transaction.autocropSource ) )
+         File.remove( transaction.autocropSource );
+      File.remove( markerPath );
+   }
+   catch ( error )
+   {
+      console.warningln( "** Warning: cannot recover DWT output transaction <raw>"
+         + markerPath + "</raw>: " + ( error.message || String( error ) ) );
+   }
+}
+
+function runDwtUpdatePhase( env, phase )
+{
+   if ( CoreApplication.platform != "Windows" )
+      return;
+   if ( !dwtBuilderDirectory )
+      return;
+   let scriptDirectory = dwtBuilderDirectory;
+   let prefix = scriptDirectory.length > 0 ? scriptDirectory + "/" : "";
+   let updateScript = prefix + "update.ps1";
+   if ( !File.exists( updateScript ) )
+      return;
+
+   let systemRoot = String( System.getEnvironmentVariable( "SystemRoot" ) || "C:/Windows" );
+   let shell = systemRoot.replace( /\\/g, "/" ) + "/System32/WindowsPowerShell/v1.0/powershell.exe";
+   if ( !File.exists( shell ) )
+   {
+      console.warningln( "** Warning: DWT-Drizzle updater cannot find Windows PowerShell." );
+      return;
+   }
+   console.noteln( "* DWT-Drizzle update phase: " + phase );
+   console.flush();
+   let arguments = [
+         "-NoLogo",
+         "-NoProfile",
+         "-ExecutionPolicy",
+         "Bypass",
+         "-File",
+         updateScript,
+         "-ScriptsDirectory",
+         scriptDirectory,
+         "-Mode",
+         phase
+      ];
+   let result = phase == "Apply"
+      ? runDwtUpdateProcessSync( shell, arguments )
+      : runExternalProcess(
+         shell,
+         arguments,
+         progress => console.noteln( "* DWT-Drizzle update: " + progress ) );
+   if ( result.canceled )
+      return;
+   for ( let line of String( result.stdout || "" ).split( /\r?\n/ ) )
+      if ( line.length > 0 )
+         console.noteln( line );
+   for ( let line of String( result.stderr || "" ).split( /\r?\n/ ) )
+      if ( line.length > 0 )
+         console.warningln( line );
+   if ( !result.ok )
+   {
+      let message = "DWT-Drizzle self-update " + phase + " failed. "
+         + "The current installed version remains usable.";
+      console.warningln( "** Warning: " + message );
+      env.params.processLogger.addWarning( message );
+   }
+   console.flush();
+}
+
+function runDwtUpdateProcessSync( executable, args )
+{
+   let process = new ExternalProcess;
+   try
+   {
+      if ( process.start( executable, args ) === false )
+         return { ok: false, stdout: "", stderr: "Cannot start the DWT update helper." };
+      if ( !process.waitForStarted( 60000 ) )
+      {
+         stopDwtUpdateProcess( process );
+         return { ok: false, stdout: String( process.stdout ), stderr: String( process.stderr ) };
+      }
+      if ( !process.waitForFinished( -1 ) )
+      {
+         stopDwtUpdateProcess( process );
+         return { ok: false, stdout: String( process.stdout ), stderr: String( process.stderr ) };
+      }
+      return {
+         ok: process.exitStatus == ProcessExitStatus.Normal && process.exitCode === 0,
+         stdout: String( process.stdout ),
+         stderr: String( process.stderr )
+      };
+   }
+   catch ( error )
+   {
+      stopDwtUpdateProcess( process );
+      return {
+         ok: false,
+         stdout: String( process.stdout ),
+         stderr: String( process.stderr ) + ( error.message || String( error ) )
+      };
+   }
+}
+
+function stopDwtUpdateProcess( process )
+{
+   if ( process.isStarting )
+      process.waitForStarted( 250 );
+   if ( process.isRunning )
+   {
+      process.terminate();
+      process.waitForFinished( 1000 );
+   }
+   if ( process.isStarting || process.isRunning )
+   {
+      process.kill();
+      process.waitForFinished( 1000 );
+   }
 }

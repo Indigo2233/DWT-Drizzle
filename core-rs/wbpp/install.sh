@@ -69,9 +69,12 @@ fi
 
 mkdir -p "$destination/bin"
 install -m 0755 "$backend" "$destination/bin/dwt-backend"
-for file in pipeline-builder.js pipeline-builder-ui.js event-script.js dwt-backend.json.example README.md; do
+for file in pipeline-builder.js pipeline-builder-ui.js event-script.js update.ps1 dwt-backend.json.example dwt-wbpp-version.json README.md; do
     install -m 0644 "$source_dir/$file" "$destination/$file"
 done
+install -m 0644 "$source_dir/stable-launcher.js" "$scripts/DWT-Drizzle-pipeline-builder-ui.js"
+install -m 0644 "$source_dir/recover.ps1" "$scripts/DWT-Drizzle-recover.ps1"
+rm -f "$destination/dwt-wbpp-update-state.json"
 
 printf 'Installed DWT-Drizzle WBPP scripts in %s\n' "$destination"
-printf 'Select %s/pipeline-builder-ui.js in WBPP > Pipeline > Pipeline scripting > Pipeline builder.\n' "$destination"
+printf 'Select %s/DWT-Drizzle-pipeline-builder-ui.js in WBPP > Pipeline > Pipeline scripting > Pipeline builder.\n' "$scripts"
