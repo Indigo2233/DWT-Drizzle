@@ -37,7 +37,7 @@ impl Default for RegistrationConfig {
         Self {
             max_stars: 80,
             detection_sigma: 5.0,
-            separation: 3,
+            separation: 8,
             match_radius: 3.0,
             min_matches: 8,
         }
@@ -246,29 +246,27 @@ fn fit_translation(
 
 /// Detects bright, separated local maxima above a robust MAD threshold.
 pub fn detect_stars(frame: &Frame, config: RegistrationConfig) -> BackendResult<Vec<Star>> {
-    let mut finite: Vec<_> = (0..frame.shape().pixel_count())
-        .map(|index| frame.value_at(index))
-        .filter(|value| value.is_finite())
-        .collect();
-    let Some(sky_median) = select_median(&mut finite) else {
+    let Some((sky_median, sky_mad, sample_peak)) = sample_sky_statistics(frame) else {
         return Ok(Vec::new());
     };
-    let peak = finite.iter().copied().fold(sky_median, f32::max) - sky_median;
-    for sample in &mut finite {
-        *sample = (*sample - sky_median).abs();
-    }
-    let mad = f64::from(select_median(&mut finite).unwrap_or(0.0));
     let sky_median = f64::from(sky_median);
-    let mut threshold = sky_median + config.detection_sigma * 1.4826 * mad.max(1.0e-30);
-    if mad <= 1.0e-6 {
-        threshold = threshold.max(sky_median + f64::from(peak) * 1.0e-3);
+    let noise = f64::from(sky_mad) * 1.4826;
+    let mut threshold = sky_median + config.detection_sigma * noise.max(1.0e-30);
+    if f64::from(sky_mad) <= 1.0e-6 {
+        threshold = threshold.max(sky_median + f64::from(sample_peak) * 1.0e-3);
     }
     if !threshold.is_finite() {
         threshold = sky_median;
     }
-    let mut stars = Vec::new();
-    for y in 1..frame.height().saturating_sub(1) {
-        for x in 1..frame.width().saturating_sub(1) {
+
+    // A saturated star often has dozens of equal-valued peak pixels. Rank
+    // candidates by a short-aperture flux so those plateaus do not fill the
+    // catalog in scan order.
+    const EDGE_MARGIN: usize = 8;
+    const FLUX_RADIUS: usize = 8;
+    let mut candidates = Vec::new();
+    for y in EDGE_MARGIN..frame.height().saturating_sub(EDGE_MARGIN) {
+        for x in EDGE_MARGIN..frame.width().saturating_sub(EDGE_MARGIN) {
             let value = f64::from(frame.pixel(x, y).unwrap_or(f32::NAN));
             if !value.is_finite() || value <= threshold {
                 continue;
@@ -284,6 +282,10 @@ pub fn detect_stars(frame: &Frame, config: RegistrationConfig) -> BackendResult<
                             .pixel((x as isize + dx) as usize, (y as isize + dy) as usize)
                             .unwrap_or(f32::NAN),
                     );
+                    if !neighbour.is_finite() {
+                        local_maximum = false;
+                        break;
+                    }
                     let neighbour_position =
                         ((x as isize + dx) as usize, (y as isize + dy) as usize);
                     if neighbour > value || (neighbour == value && neighbour_position < (x, y)) {
@@ -306,24 +308,82 @@ pub fn detect_stars(frame: &Frame, config: RegistrationConfig) -> BackendResult<
                     }
                 };
                 let index = y * frame.width() + x;
-                stars.push(Star {
-                    x: x as f64
-                        + 0.5
-                        + offset(frame.value_at(index - 1), frame.value_at(index + 1)),
-                    y: y as f64
-                        + 0.5
-                        + offset(
-                            frame.value_at(index - frame.width()),
-                            frame.value_at(index + frame.width()),
-                        ),
-                    peak: value - sky_median,
+                candidates.push(StarCandidate {
+                    star: Star {
+                        x: x as f64
+                            + 0.5
+                            + offset(frame.value_at(index - 1), frame.value_at(index + 1)),
+                        y: y as f64
+                            + 0.5
+                            + offset(
+                                frame.value_at(index - frame.width()),
+                                frame.value_at(index + frame.width()),
+                            ),
+                        peak: value - sky_median,
+                    },
+                    quality: aperture_quality(frame, x, y, sky_median, FLUX_RADIUS),
                 });
             }
         }
     }
-    stars.sort_by(|left, right| right.peak.total_cmp(&left.peak));
+    // Catalog order is the brightness contract used by throughput QC and field
+    // diagnostics. Keep it based on aperture flux even when saturated cores
+    // have identical central peaks.
+    candidates.sort_by(|left, right| {
+        right
+            .quality
+            .total_cmp(&left.quality)
+            .then_with(|| right.star.peak.total_cmp(&left.star.peak))
+    });
+    let mut stars: Vec<_> = candidates
+        .into_iter()
+        .map(|candidate| candidate.star)
+        .collect();
     suppress_close(&mut stars, config.separation, config.max_stars);
     Ok(stars)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StarCandidate {
+    star: Star,
+    quality: f64,
+}
+
+fn sample_sky_statistics(frame: &Frame) -> Option<(f32, f32, f32)> {
+    const TARGET_SAMPLES: usize = 262_144;
+    let stride = ((frame.shape().pixel_count() as f64 / TARGET_SAMPLES as f64)
+        .sqrt()
+        .ceil() as usize)
+        .max(1);
+    let mut samples = Vec::with_capacity(TARGET_SAMPLES.min(frame.shape().pixel_count()));
+    for y in (stride / 2..frame.height()).step_by(stride) {
+        for x in (stride / 2..frame.width()).step_by(stride) {
+            let value = frame.value_at(y * frame.width() + x);
+            if value.is_finite() {
+                samples.push(value);
+            }
+        }
+    }
+    let median = select_median(&mut samples)?;
+    let peak = samples.iter().copied().fold(median, f32::max) - median;
+    for sample in &mut samples {
+        *sample = (*sample - median).abs();
+    }
+    let mad = select_median(&mut samples).unwrap_or(0.0);
+    Some((median, mad, peak))
+}
+
+fn aperture_quality(frame: &Frame, x: usize, y: usize, sky: f64, radius: usize) -> f64 {
+    let mut sum = 0.0;
+    for row in y - radius..=y + radius {
+        for column in x - radius..=x + radius {
+            let value = f64::from(frame.value_at(row * frame.width() + column)) - sky;
+            if value.is_finite() {
+                sum += value.max(0.0);
+            }
+        }
+    }
+    sum
 }
 
 /// Measures the half-maximum diameter of isolated stellar peaks.
@@ -427,7 +487,7 @@ pub fn estimate_similarity_seed(
         return None;
     }
     let bin_count = 720_usize;
-    let mut best = None;
+    let mut angle_candidates = Vec::new();
     for scale in scale_candidates() {
         let mut votes = vec![0_usize; bin_count];
         for reference_pair in &reference_pairs {
@@ -445,35 +505,76 @@ pub fn estimate_similarity_seed(
                 votes[bin] += 1;
             }
         }
-        let (peak, count) = votes
-            .iter()
-            .copied()
-            .enumerate()
-            .max_by_key(|&(_, count)| count)?;
-        if best.is_none_or(|(best_count, _, _)| count > best_count) {
-            best = Some((count, scale, peak));
+        let mut peaks: Vec<_> = (0..bin_count)
+            .filter_map(|peak| {
+                let count = votes[peak];
+                let previous = votes[(peak + bin_count - 1) % bin_count];
+                let next = votes[(peak + 1) % bin_count];
+                (count >= 3 && count >= previous && count >= next).then_some((count, peak))
+            })
+            .collect();
+        peaks.sort_unstable_by_key(|&(count, peak)| (std::cmp::Reverse(count), peak));
+        angle_candidates.extend(
+            peaks
+                .into_iter()
+                .take(4)
+                .map(|(count, peak)| (count, scale, peak)),
+        );
+    }
+    angle_candidates.sort_unstable_by_key(|&(count, scale, peak)| {
+        (
+            std::cmp::Reverse(count),
+            (scale - 1.0).abs().to_bits(),
+            peak,
+        )
+    });
+    let mut best = None;
+    for (votes, scale, peak) in angle_candidates.into_iter().take(32) {
+        if votes < 3 {
+            break;
+        }
+        let Some((transform, matches)) = seed_from_angle(
+            reference,
+            frame,
+            &reference_pairs,
+            &frame_pairs,
+            scale,
+            peak,
+        ) else {
+            continue;
+        };
+        if best.is_none_or(|(_, best_matches)| matches > best_matches) {
+            best = Some((transform, matches));
         }
     }
-    let (votes, scale, peak) = best?;
-    if votes < 3 {
-        return None;
-    }
-    let theta = -(peak as f64 / bin_count as f64 * 360.0).to_radians();
+    best
+}
+
+fn seed_from_angle(
+    reference: &[Star],
+    frame: &[Star],
+    reference_pairs: &[StarPair],
+    frame_pairs: &[StarPair],
+    scale: f64,
+    peak: usize,
+) -> Option<(SimilarityTransform, usize)> {
+    const BIN_COUNT: usize = 720;
+    let theta = -(peak as f64 / BIN_COUNT as f64 * 360.0).to_radians();
     let rotation = SimilarityTransform::new(scale, theta, 0.0, 0.0).ok()?;
     let tolerance = (1.0_f64 / scale).max(2.0);
     let mut translations: Vec<(f64, f64, usize)> = Vec::new();
-    for reference_pair in &reference_pairs {
+    for reference_pair in reference_pairs {
         let target_length = reference_pair.length / scale;
         let lower = frame_pairs.partition_point(|pair| pair.length < target_length - tolerance);
         let upper = frame_pairs.partition_point(|pair| pair.length <= target_length + tolerance);
         for frame_pair in &frame_pairs[lower..upper] {
             let difference =
                 (frame_pair.angle - reference_pair.angle).rem_euclid(std::f64::consts::TAU);
-            let bin = ((difference / std::f64::consts::TAU) * bin_count as f64).round() as usize
-                % bin_count;
-            let distance = ((bin as isize - peak as isize + bin_count as isize / 2)
-                .rem_euclid(bin_count as isize))
-                - bin_count as isize / 2;
+            let bin = ((difference / std::f64::consts::TAU) * BIN_COUNT as f64).round() as usize
+                % BIN_COUNT;
+            let distance = ((bin as isize - peak as isize + BIN_COUNT as isize / 2)
+                .rem_euclid(BIN_COUNT as isize))
+                - BIN_COUNT as isize / 2;
             if distance.abs() > 2 {
                 continue;
             }
@@ -699,9 +800,90 @@ mod tests {
         let result = register_frame(&reference, &frame, RegistrationConfig::default())
             .expect("registration");
         assert!((result.transform.scale - expected.scale).abs() < 0.015);
-        assert!((result.transform.theta - expected.theta).abs() < 0.015);
+        assert!(
+            ((result.transform.theta - expected.theta + std::f64::consts::PI)
+                .rem_euclid(std::f64::consts::TAU)
+                - std::f64::consts::PI)
+                .abs()
+                < 0.015
+        );
         assert!((result.transform.tx - expected.tx).abs() < 3.0);
         assert!((result.transform.ty - expected.ty).abs() < 3.0);
+    }
+
+    #[test]
+    fn register_frame_recovers_half_turn() {
+        let base = [
+            (45.0, 52.0),
+            (92.0, 38.0),
+            (150.0, 55.0),
+            (203.0, 87.0),
+            (61.0, 112.0),
+            (124.0, 102.0),
+            (181.0, 126.0),
+            (42.0, 171.0),
+            (96.0, 158.0),
+            (153.0, 176.0),
+            (211.0, 164.0),
+            (73.0, 209.0),
+            (132.0, 214.0),
+            (190.0, 205.0),
+        ];
+        let expected =
+            SimilarityTransform::new(1.0, std::f64::consts::PI, 256.0, 256.0).expect("transform");
+        let inverse = expected.inverse().expect("inverse");
+        let frame_points: Vec<(f64, f64)> =
+            base.iter().map(|&(x, y)| inverse.apply(x, y)).collect();
+        let reference = render_stars(256, 256, &base);
+        let frame = render_stars(256, 256, &frame_points);
+        let result = register_frame(&reference, &frame, RegistrationConfig::default())
+            .expect("registration");
+        assert!((result.transform.scale - expected.scale).abs() < 0.015);
+        assert!(
+            ((result.transform.theta - expected.theta + std::f64::consts::PI)
+                .rem_euclid(std::f64::consts::TAU)
+                - std::f64::consts::PI)
+                .abs()
+                < 0.015
+        );
+        assert!((result.transform.tx - expected.tx).abs() < 3.0);
+        assert!((result.transform.ty - expected.ty).abs() < 3.0);
+    }
+
+    #[test]
+    fn saturated_plateaus_do_not_hide_stellar_halo_flux() {
+        let (width, height) = (1024, 1024);
+        let mut pixels = vec![0.01_f32; width * height];
+        for index in 0..24 {
+            let x = 32 + index * 40;
+            let y = 20;
+            for row in y - 1..=y + 1 {
+                for column in x - 1..=x + 1 {
+                    pixels[row * width + column] = 5.0;
+                }
+            }
+        }
+        let (cx, cy) = (700.5_f64, 700.5_f64);
+        for y in 680..=721 {
+            for x in 680..=721 {
+                let dx = x as f64 + 0.5 - cx;
+                let dy = y as f64 + 0.5 - cy;
+                let value = 20.0 * (-(dx * dx + dy * dy) / (2.0 * 4.0 * 4.0)).exp();
+                let index = y * width + x;
+                pixels[index] = pixels[index].max(value as f32).min(5.0);
+            }
+        }
+        let frame = Frame::new(width, height, pixels).expect("synthetic frame");
+        let stars = detect_stars(
+            &frame,
+            RegistrationConfig {
+                max_stars: 20,
+                ..RegistrationConfig::default()
+            },
+        )
+        .expect("star detection");
+        assert!(stars[0].x > 650.0 && stars[0].x < 750.0);
+        assert!(stars[0].y > 650.0 && stars[0].y < 750.0);
     }
 
     fn render_stars(width: usize, height: usize, points: &[(f64, f64)]) -> Frame {

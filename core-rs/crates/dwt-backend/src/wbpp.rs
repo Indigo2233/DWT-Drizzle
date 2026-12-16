@@ -601,9 +601,8 @@ pub fn run_calibrated_pws_with_progress(
     for (index, (frame, raster_path)) in enabled.iter().zip(&raster_paths).enumerate() {
         let exposure_scale = median_exposure / positive(frame.exposure).unwrap_or(median_exposure);
         let raster = if mapped_frames {
-            let mut mapped =
-                Frame::mapped_f32(shape.width, shape.height, raster_path)
-                    .map_err(|error| WbppError::Message(error.to_string()))?;
+            let mut mapped = Frame::mapped_f32(shape.width, shape.height, raster_path)
+                .map_err(|error| WbppError::Message(error.to_string()))?;
             mapped.set_scale(exposure_scale);
             mapped
         } else {
@@ -1027,22 +1026,27 @@ fn retain_frames<T>(frames: &mut Vec<T>, retained: &[bool]) {
 }
 
 fn trail_reference_stars(catalog: &[Star]) -> Vec<Star> {
-    let peak_limit = catalog.first().map_or(0.0, |star| 0.8 * star.peak);
-    catalog
-        .iter()
-        .enumerate()
-        .filter(|&(index, star)| {
-            star.peak < peak_limit
-                && catalog.iter().enumerate().all(|(other, candidate)| {
-                    index == other
-                        || candidate.peak >= peak_limit
-                        || (star.x - candidate.x).powi(2) + (star.y - candidate.y).powi(2)
-                            >= 25.0_f64.powi(2)
-                })
-        })
-        .take(120)
-        .map(|(_, star)| *star)
-        .collect()
+    const SEPARATION_SQUARED: f64 = 25.0 * 25.0;
+    let bright_count = catalog.len().div_ceil(10);
+    let (bright, candidates) = catalog.split_at(bright_count);
+    let mut selected = Vec::with_capacity(120);
+    for star in candidates {
+        if bright.iter().any(|other| {
+            (star.x - other.x).powi(2) + (star.y - other.y).powi(2) < SEPARATION_SQUARED
+        }) {
+            continue;
+        }
+        if selected.iter().any(|other: &Star| {
+            (star.x - other.x).powi(2) + (star.y - other.y).powi(2) < SEPARATION_SQUARED
+        }) {
+            continue;
+        }
+        selected.push(*star);
+        if selected.len() == 120 {
+            break;
+        }
+    }
+    selected
 }
 
 fn reference_candidates(
@@ -1299,6 +1303,29 @@ mod tests {
         assert!(check_memory_budget("test allocation", 7 * GIB, 8 * GIB).is_ok());
         assert!(check_memory_budget("test allocation", 7 * GIB + 1, 8 * GIB).is_err());
         assert!(check_memory_budget("test allocation", GIB, 0).is_ok());
+    }
+
+    #[test]
+    fn trail_reference_stars_follow_flux_order() {
+        let mut catalog: Vec<_> = (0..100)
+            .map(|index| Star {
+                x: f64::from(index % 10) * 40.0 + 50.0,
+                y: f64::from(index / 10) * 40.0 + 50.0,
+                peak: 1.0,
+            })
+            .collect();
+        catalog[0].peak = 0.1;
+        let selected = trail_reference_stars(&catalog);
+        assert!(selected.len() >= 20);
+        assert!(
+            selected
+                .iter()
+                .all(|star| (star.x - catalog[0].x).hypot(star.y - catalog[0].y) >= 25.0)
+        );
+        assert_eq!(
+            catalog.iter().map(|star| star.peak).fold(0.0, f64::max),
+            1.0
+        );
     }
 
     #[test]
