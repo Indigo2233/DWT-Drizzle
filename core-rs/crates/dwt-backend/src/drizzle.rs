@@ -458,7 +458,7 @@ impl DropProjector {
                 .correction
                 .map(|field| field.output_row(y as f64 + 0.5, self.output_scale));
             for x in source_x.clone() {
-                let value = f64::from(frame.pixels()[y * frame.width() + x]);
+                let value = f64::from(frame.value_at(y * frame.width() + x));
                 if !value.is_finite() {
                     continue;
                 }

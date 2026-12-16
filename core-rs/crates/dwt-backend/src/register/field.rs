@@ -78,7 +78,7 @@ pub(crate) fn guide_centroid(frame: &Frame, star: &Star) -> Option<[f64; 2]> {
     let mut background = Vec::with_capacity(64);
     for row in y - RADIUS..=y + RADIUS {
         for col in x - RADIUS..=x + RADIUS {
-            let value = frame.pixels()[row * frame.width() + col];
+            let value = frame.value_at(row * frame.width() + col);
             if row.abs_diff(y).pow(2) + col.abs_diff(x).pow(2) > 16 && value.is_finite() {
                 background.push(value);
             }
@@ -93,7 +93,7 @@ pub(crate) fn guide_centroid(frame: &Frame, star: &Star) -> Option<[f64; 2]> {
             if row.abs_diff(y).pow(2) + col.abs_diff(x).pow(2) > 9 {
                 continue;
             }
-            let value = frame.pixels()[row * frame.width() + col];
+            let value = frame.value_at(row * frame.width() + col);
             if !value.is_finite() || value >= 0.8 {
                 return None;
             }

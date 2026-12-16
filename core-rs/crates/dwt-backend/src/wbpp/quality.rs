@@ -29,7 +29,7 @@ pub(super) fn aperture_flux(frame: &Frame, star: &Star) -> Option<f32> {
     for row in y - OUTER..=y + OUTER {
         for column in x - OUTER..=x + OUTER {
             let radius = row.abs_diff(y).pow(2) + column.abs_diff(x).pow(2);
-            let pixel = frame.pixels()[row * frame.width() + column];
+            let pixel = frame.value_at(row * frame.width() + column);
             if radius <= CORE_SQUARED {
                 if !pixel.is_finite() || pixel >= 0.9 {
                     return None;

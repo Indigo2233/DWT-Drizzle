@@ -539,11 +539,20 @@ pub fn run_calibrated_pws_with_progress(
         ));
     }
     let frame_bytes = (shape.pixel_count() as u64).saturating_mul(4);
-    // Allow scratch storage for decoding and star detection alongside resident frames.
-    ensure_memory_available(
-        "loading calibrated frames",
-        frame_bytes.saturating_mul(enabled.len() as u64 + 3),
-    )?;
+    let resident_required = frame_bytes.saturating_mul(enabled.len() as u64 + 3);
+    let force_memory_map = std::env::var("DWT_FORCE_MMAP")
+        .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let mapped_frames = force_memory_map || !memory_budget_allows(resident_required);
+    if mapped_frames {
+        progress("Using memory-mapped frame storage", 0, 1);
+        ensure_memory_available(
+            "mapping calibrated frames with one-frame scratch space",
+            frame_bytes.saturating_mul(2),
+        )?;
+    } else {
+        // Allow scratch storage for decoding and star detection alongside resident frames.
+        ensure_memory_available("loading calibrated frames", resident_required)?;
+    }
 
     let mut seen_paths = std::collections::BTreeSet::new();
     let mut raster_paths = Vec::with_capacity(enabled.len());
@@ -581,15 +590,30 @@ pub fn run_calibrated_pws_with_progress(
     let mut measured_fwhm = Vec::with_capacity(input_count);
     let mut usable = Vec::with_capacity(input_count);
     let mut warnings = Vec::new();
+    if mapped_frames {
+        warnings.push(
+            "Low-memory mode: calibrated frames are memory-mapped; expect additional disk I/O."
+                .to_string(),
+        );
+        progress("Using memory-mapped frame storage", 1, 1);
+    }
     progress("Reading and measuring frames", 0, input_count);
     for (index, (frame, raster_path)) in enabled.iter().zip(&raster_paths).enumerate() {
-        let mut pixels = read_f32_le(raster_path, shape.pixel_count())?;
         let exposure_scale = median_exposure / positive(frame.exposure).unwrap_or(median_exposure);
-        for pixel in &mut pixels {
-            *pixel *= exposure_scale;
-        }
-        let raster = Frame::new(shape.width, shape.height, pixels)
-            .map_err(|error| WbppError::Message(error.to_string()))?;
+        let raster = if mapped_frames {
+            let mut mapped =
+                Frame::mapped_f32(shape.width, shape.height, raster_path)
+                    .map_err(|error| WbppError::Message(error.to_string()))?;
+            mapped.set_scale(exposure_scale);
+            mapped
+        } else {
+            let mut pixels = read_f32_le(raster_path, shape.pixel_count())?;
+            for pixel in &mut pixels {
+                *pixel *= exposure_scale;
+            }
+            Frame::new(shape.width, shape.height, pixels)
+                .map_err(|error| WbppError::Message(error.to_string()))?
+        };
         let stars = detect_stars(&raster, registration)
             .map_err(|error| WbppError::Message(error.to_string()))?;
         // The WBPP PSF measurement is less sensitive to isolated pixel peaks
@@ -970,15 +994,14 @@ fn match_sky_levels(
         .map(|(frame, transform)| {
             (*transform)?;
             samples.clear();
-            let pixels = frame.pixels();
-            let stride = pixels.len().div_ceil(SAMPLE_COUNT) | 1;
-            samples.extend(
-                pixels
-                    .iter()
-                    .step_by(stride)
-                    .copied()
-                    .filter(|v| v.is_finite()),
-            );
+            let pixel_count = frame.shape().pixel_count();
+            let stride = pixel_count.div_ceil(SAMPLE_COUNT) | 1;
+            for index in (0..pixel_count).step_by(stride) {
+                let value = frame.value_at(index);
+                if value.is_finite() {
+                    samples.push(value);
+                }
+            }
             select_median(&mut samples)
         })
         .collect();
@@ -987,9 +1010,7 @@ fn match_sky_levels(
         if let Some(level) = level {
             let offset = sky - level;
             if offset != 0.0 {
-                for pixel in frame.pixels_mut() {
-                    *pixel += offset;
-                }
+                frame.add_offset(offset);
             }
         }
     }
@@ -1234,6 +1255,13 @@ fn ensure_memory_available(phase: &str, required: u64) -> Result<(), WbppError> 
     let mut system = sysinfo::System::new();
     system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
     check_memory_budget(phase, required, system.available_memory())
+}
+
+fn memory_budget_allows(required: u64) -> bool {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
+    let available = system.available_memory();
+    available > 0 && required <= available - available / 8
 }
 
 fn check_memory_budget(phase: &str, required: u64, available: u64) -> Result<(), WbppError> {
@@ -1487,7 +1515,12 @@ mod tests {
         assert_eq!(result.registered_frames, 2);
         assert_eq!(result.xdrz_transforms, 0);
         assert_eq!(result.sharp_reference_frames, 2);
-        assert!(result.warnings.is_empty());
+        assert!(
+            result
+                .warnings
+                .iter()
+                .all(|warning| warning.starts_with("Low-memory mode"))
+        );
         let output = read_f32_le(
             &result.output_raster,
             result.raster_shape[0] * result.raster_shape[1],

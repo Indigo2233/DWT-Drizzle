@@ -246,10 +246,8 @@ fn fit_translation(
 
 /// Detects bright, separated local maxima above a robust MAD threshold.
 pub fn detect_stars(frame: &Frame, config: RegistrationConfig) -> BackendResult<Vec<Star>> {
-    let pixels = frame.pixels();
-    let mut finite: Vec<_> = pixels
-        .iter()
-        .copied()
+    let mut finite: Vec<_> = (0..frame.shape().pixel_count())
+        .map(|index| frame.value_at(index))
         .filter(|value| value.is_finite())
         .collect();
     let Some(sky_median) = select_median(&mut finite) else {
@@ -309,10 +307,15 @@ pub fn detect_stars(frame: &Frame, config: RegistrationConfig) -> BackendResult<
                 };
                 let index = y * frame.width() + x;
                 stars.push(Star {
-                    x: x as f64 + 0.5 + offset(pixels[index - 1], pixels[index + 1]),
+                    x: x as f64
+                        + 0.5
+                        + offset(frame.value_at(index - 1), frame.value_at(index + 1)),
                     y: y as f64
                         + 0.5
-                        + offset(pixels[index - frame.width()], pixels[index + frame.width()]),
+                        + offset(
+                            frame.value_at(index - frame.width()),
+                            frame.value_at(index + frame.width()),
+                        ),
                     peak: value - sky_median,
                 });
             }
@@ -332,7 +335,7 @@ pub(crate) fn estimate_fwhm(frame: &Frame, stars: &[Star]) -> Option<f32> {
         if x < RADIUS || y < RADIUS || x + RADIUS >= frame.width() || y + RADIUS >= frame.height() {
             continue;
         }
-        let pixel = |x, y| frame.pixels()[y * frame.width() + x];
+        let pixel = |x, y| frame.value_at(y * frame.width() + x);
         let mut corners = [
             pixel(x - RADIUS, y - RADIUS),
             pixel(x + RADIUS, y - RADIUS),

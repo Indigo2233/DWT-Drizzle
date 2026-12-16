@@ -231,6 +231,17 @@ channels. Raw CFA Drizzle, wgpu, and parity with the Python radial distortion
 model are open implementation areas. The Rust result JSON records the
 registered-frame count, fallback counts, the number of sharp reference frames,
 the output XISF paths, and the autocrop rectangle.
-Calibrated frames remain in memory. The backend checks available RAM before
-loading a group and again before allocating the Drizzle canvas. Reduce the
-group size or Drizzle scale if the estimated allocation exceeds the budget.
+
+The backend first tries resident float32 frames when the available-memory
+budget can hold the whole group. When that estimate does not fit, it
+automatically switches to read-only memory-mapped rasters. Exposure scaling and
+sky offsets remain in frame metadata, so the stacked result keeps the same
+calculation while only one frame-sized scratch buffer is needed during
+registration. This mode adds disk I/O. Set `DWT_FORCE_MMAP=1` to force it for
+diagnostics or constrained-memory systems.
+
+The Drizzle canvas still exists at scale 1. For a 9576 × 6388 frame it has
+61.17 million output pixels. Integration currently keeps the image, N_eff,
+coverage, and frame-count arrays, totaling 16 bytes per pixel or about
+0.91 GiB. Reference and region-field work raises the checked canvas budget to
+32 bytes per pixel, about 1.82 GiB before its normal headroom.

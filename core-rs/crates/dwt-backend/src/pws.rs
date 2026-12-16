@@ -252,7 +252,7 @@ pub fn stack_aligned(
         deviations.clear();
         keep.fill(true);
         for frame in frames {
-            let value = frame.pixels()[pixel_index];
+            let value = frame.value_at(pixel_index);
             if value.is_finite() {
                 values.push(value);
             }
@@ -271,7 +271,7 @@ pub fn stack_aligned(
             let mad = median_f32(&deviations).ok_or(BackendError::EmptyPixels)?;
             let mut rejected = 0_usize;
             for (frame_index, frame) in frames.iter().enumerate() {
-                let value = frame.pixels()[pixel_index];
+                let value = frame.value_at(pixel_index);
                 let threshold = rejection.sigma_multiplier * 1.4826 * mad
                     + detail_allowance[frame_index] * region_score.max(0.0) * signal;
                 if value.is_finite() && (value - anchor).abs() > threshold {
@@ -300,7 +300,7 @@ pub fn stack_aligned(
             if !keep[frame_index] {
                 continue;
             }
-            let value = frame.pixels()[pixel_index];
+            let value = frame.value_at(pixel_index);
             if !value.is_finite() {
                 continue;
             }
@@ -346,7 +346,7 @@ fn estimate_detail_allowance(
         }
         values.clear();
         for frame in frames {
-            let value = frame.pixels()[pixel_index];
+            let value = frame.value_at(pixel_index);
             if value.is_finite() {
                 values.push(value);
             }
@@ -360,7 +360,7 @@ fn estimate_detail_allowance(
             continue;
         }
         for (frame_index, frame) in frames.iter().enumerate() {
-            let value = frame.pixels()[pixel_index];
+            let value = frame.value_at(pixel_index);
             if value.is_finite() {
                 ratios_by_frame[frame_index].push((value - anchor).abs() / signal);
             }
@@ -477,23 +477,19 @@ pub(crate) fn estimate_noise(frame: &Frame) -> Option<f32> {
     let (width, height) = (frame.width(), frame.height());
     let mut differences = Vec::with_capacity((height.saturating_sub(1) / 2) * width.div_ceil(2));
     for y in (2..height).step_by(2) {
-        let current = &frame.pixels()[y * width..(y + 1) * width];
-        let previous = &frame.pixels()[(y - 2) * width..(y - 1) * width];
-        differences.extend(
-            current
-                .iter()
-                .zip(previous)
-                .step_by(2)
-                .map(|(value, prior)| value - prior)
-                .filter(|value| value.is_finite()),
-        );
+        for x in (0..width).step_by(2) {
+            let current = frame.value_at(y * width + x);
+            let previous = frame.value_at((y - 2) * width + x);
+            let difference = current - previous;
+            if difference.is_finite() {
+                differences.push(difference);
+            }
+        }
     }
     let normalizer = if differences.is_empty() {
         differences.extend(
-            frame
-                .pixels()
-                .iter()
-                .copied()
+            (0..frame.shape().pixel_count())
+                .map(|index| frame.value_at(index))
                 .filter(|value| value.is_finite()),
         );
         1.0
