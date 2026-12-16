@@ -1526,7 +1526,7 @@ function runDwtUpdatePhase( env, phase )
    }
    console.noteln( "* DWT-Drizzle update phase: " + phase );
    console.flush();
-   let arguments = [
+   let updateArguments = [
          "-NoLogo",
          "-NoProfile",
          "-ExecutionPolicy",
@@ -1539,10 +1539,10 @@ function runDwtUpdatePhase( env, phase )
          phase
       ];
    let result = phase == "Apply"
-      ? runDwtUpdateProcessSync( shell, arguments )
+      ? runDwtUpdateProcessSync( shell, updateArguments )
       : runExternalProcess(
          shell,
-         arguments,
+         updateArguments,
          progress => console.noteln( "* DWT-Drizzle update: " + progress ) );
    if ( result.canceled )
       return;
