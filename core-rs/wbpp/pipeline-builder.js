@@ -4,8 +4,8 @@
 //   Pipeline > Pipeline scripting > Pipeline builder
 //
 // The standard WBPP light pipeline is assembled and the DWT operation is
-// queued before standard integration. Update preparation and installation run
-// once inside the DWT operation, after all component scripts have been loaded.
+// queued before standard integration. The stable launcher checks and applies
+// updates before loading this implementation.
 
 let dwtBuilderDirectory = File.extractDrive( engine.pipelineBuilderScriptFile )
    + File.extractDirectory( engine.pipelineBuilderScriptFile );
@@ -33,8 +33,6 @@ dwtOperationBlock._run = function( env, requestInterruption )
    let cfg = dwtRunConfig || readDwtConfiguration( engine, false );
    let excludedFrames = new Set( cfg.excludeFrames.map( dwtPathKey ) );
    recoverDwtStagedProducts( engine.outputDirectory + "/master" );
-   if ( cfg.autoUpdate )
-      runDwtUpdatePhase( env, "Prepare" );
 
    let groups = dwtLightGroups();
    let completed = 0;
@@ -174,8 +172,6 @@ dwtOperationBlock._run = function( env, requestInterruption )
          : "DWT-Drizzle autocrop failed";
       return autocropStatus;
    }
-   if ( cfg.autoUpdate )
-      runDwtUpdatePhase( env, "Apply" );
    this.statusMessage = completed + " light group(s) integrated";
    console.noteln( "* DWT-Drizzle handoff complete: " + completed + " group(s)." );
    console.flush();
@@ -1502,112 +1498,5 @@ function recoverDwtOutputTransaction( markerPath )
    {
       console.warningln( "** Warning: cannot recover DWT output transaction <raw>"
          + markerPath + "</raw>: " + ( error.message || String( error ) ) );
-   }
-}
-
-function runDwtUpdatePhase( env, phase )
-{
-   if ( CoreApplication.platform != "Windows" )
-      return;
-   if ( !dwtBuilderDirectory )
-      return;
-   let scriptDirectory = dwtBuilderDirectory;
-   let prefix = scriptDirectory.length > 0 ? scriptDirectory + "/" : "";
-   let updateScript = prefix + "update.ps1";
-   if ( !File.exists( updateScript ) )
-      return;
-
-   let systemRoot = String( System.getEnvironmentVariable( "SystemRoot" ) || "C:/Windows" );
-   let shell = systemRoot.replace( /\\/g, "/" ) + "/System32/WindowsPowerShell/v1.0/powershell.exe";
-   if ( !File.exists( shell ) )
-   {
-      console.warningln( "** Warning: DWT-Drizzle updater cannot find Windows PowerShell." );
-      return;
-   }
-   console.noteln( "* DWT-Drizzle update phase: " + phase );
-   console.flush();
-   let updateArguments = [
-         "-NoLogo",
-         "-NoProfile",
-         "-ExecutionPolicy",
-         "Bypass",
-         "-File",
-         updateScript,
-         "-ScriptsDirectory",
-         scriptDirectory,
-         "-Mode",
-         phase
-      ];
-   let result = phase == "Apply"
-      ? runDwtUpdateProcessSync( shell, updateArguments )
-      : runExternalProcess(
-         shell,
-         updateArguments,
-         progress => console.noteln( "* DWT-Drizzle update: " + progress ) );
-   if ( result.canceled )
-      return;
-   for ( let line of String( result.stdout || "" ).split( /\r?\n/ ) )
-      if ( line.length > 0 )
-         console.noteln( line );
-   for ( let line of String( result.stderr || "" ).split( /\r?\n/ ) )
-      if ( line.length > 0 )
-         console.warningln( line );
-   if ( !result.ok )
-   {
-      let message = "DWT-Drizzle self-update " + phase + " failed. "
-         + "The current installed version remains usable.";
-      console.warningln( "** Warning: " + message );
-      env.params.processLogger.addWarning( message );
-   }
-   console.flush();
-}
-
-function runDwtUpdateProcessSync( executable, args )
-{
-   let process = new ExternalProcess;
-   try
-   {
-      if ( process.start( executable, args ) === false )
-         return { ok: false, stdout: "", stderr: "Cannot start the DWT update helper." };
-      if ( !process.waitForStarted( 60000 ) )
-      {
-         stopDwtUpdateProcess( process );
-         return { ok: false, stdout: String( process.stdout ), stderr: String( process.stderr ) };
-      }
-      if ( !process.waitForFinished( -1 ) )
-      {
-         stopDwtUpdateProcess( process );
-         return { ok: false, stdout: String( process.stdout ), stderr: String( process.stderr ) };
-      }
-      return {
-         ok: process.exitStatus == ProcessExitStatus.Normal && process.exitCode === 0,
-         stdout: String( process.stdout ),
-         stderr: String( process.stderr )
-      };
-   }
-   catch ( error )
-   {
-      stopDwtUpdateProcess( process );
-      return {
-         ok: false,
-         stdout: String( process.stdout ),
-         stderr: String( process.stderr ) + ( error.message || String( error ) )
-      };
-   }
-}
-
-function stopDwtUpdateProcess( process )
-{
-   if ( process.isStarting )
-      process.waitForStarted( 250 );
-   if ( process.isRunning )
-   {
-      process.terminate();
-      process.waitForFinished( 1000 );
-   }
-   if ( process.isStarting || process.isRunning )
-   {
-      process.kill();
-      process.waitForFinished( 1000 );
    }
 }

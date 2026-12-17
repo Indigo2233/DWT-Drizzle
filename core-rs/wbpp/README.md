@@ -66,17 +66,19 @@ existing `dwt-backend.json` files when updating. If you already have a compatibl
 executable, pass `-BackendPath` on Windows or `--backend` on macOS to install it
 directly.
 
-On Windows, the DWT operation checks the latest `wbpp-rust-*` GitHub release
-once during an actual run. Network checks are cached for six hours, so WBPP GUI
-rebuilds do not trigger repeated requests. A newer ZIP is SHA-256 verified and
-prepared in the user update cache. Installation runs only after the current DWT
-backend work has completed, which keeps the loaded frontend and the backend on
-the same contract for that run. The next WBPP run uses the installed version.
+On Windows, the stable launcher checks the latest `wbpp-rust-*` GitHub release
+before it loads the pipeline implementation and builds the WBPP processing
+queue. Network checks are cached for six hours, so repeated GUI rebuilds do not
+trigger repeated requests. A newer ZIP is SHA-256 verified, prepared in the user
+update cache, and applied before `pipeline-builder-ui.js` and
+`pipeline-builder.js` are loaded. The current WBPP run therefore uses the newly
+installed frontend and backend together.
 Updates without a GitHub SHA-256 digest are refused. The Windows installer
 stages a complete replacement directory and rolls back if the final directory
 swap fails. The installation directory must be writable. Set
-`"autoUpdate": false` to disable the check. Automatic update is currently
-Windows-only.
+`"autoUpdate": false` to disable the check. A change made in the Settings
+dialog is saved for the next WBPP run because the stable launcher has already
+run before that dialog appears. Automatic update is currently Windows-only.
 Source-tree installations record `"source"` and skip automatic updates until
 the release installer records an actual release tag.
 
@@ -128,7 +130,7 @@ WBPP provides the input files, output directory, filter groups, and debayering.
 | `drizzleEnabled` | `true` | Disabling this uses 1× and pixfrac 1 while keeping registration active. |
 | `autoCrop` | `true` | Save the full master and an `_autocrop` master with an embedded `crop_mask` subimage. |
 | `autoCropCoverage` | `0.0` | Per-channel frame-coverage threshold. Zero accepts every pixel with valid data. Higher values exclude partially covered edges. Channel masks are intersected before the common rectangle is selected. |
-| `autoUpdate` | `true` | Check for a Windows WBPP update during the run, cache checks for six hours, and install a prepared update after DWT backend work completes. |
+| `autoUpdate` | `true` | Check for a Windows WBPP update before the next pipeline build, cache checks for six hours, and apply an available update before loading the frontend and backend. |
 | `clarityExponent` | `20.0` | PWS clarity parameter A. Lower values reduce the influence of frame FWHM on detail weights. |
 | `registrationStars` | `240` | Maximum catalog stars per frame, from 8 to 4096. |
 | `frameLimit` | `0` | Use the first N active frames in each WBPP group. Zero uses all. |

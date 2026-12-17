@@ -77,8 +77,8 @@
             updateCropCoverage( autoCrop.checked );
 
             autoUpdate = new CheckBox( page );
-            autoUpdate.text = "Check for updates during each run";
-            autoUpdate.toolTip = "Windows only. Network checks are cached for six hours. Prepared updates install after this DWT operation finishes.";
+            autoUpdate.text = "Check for updates on next WBPP run";
+            autoUpdate.toolTip = "Windows only. The saved setting is used by the stable launcher before the next pipeline build. Network checks are cached for six hours.";
             autoUpdate.checked = config.autoUpdate;
             let updateSwitches = new HorizontalSizer;
             updateSwitches.spacing = 12;

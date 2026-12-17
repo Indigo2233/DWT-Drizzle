@@ -221,7 +221,7 @@ if ($Mode -eq "Apply")
         Remove-SafeDirectory $pendingStage $packagesRoot
         Write-UpdateStatus (
             "Updated to " + $pendingReleaseTag +
-            ". The current WBPP run continues with the loaded frontend and the already-completed backend work."
+            ". Subsequent pipeline builds will use this version."
         )
         exit 0
     }
@@ -414,7 +414,7 @@ try
     $state.pendingBackend = $backend
     $state.pendingStage = $stage
     Save-State $stateFile $state
-    Write-UpdateStatus ("Prepared " + $state.pendingReleaseTag + " for installation after this run.")
+    Write-UpdateStatus ("Prepared " + $state.pendingReleaseTag + " for installation.")
 }
 catch
 {
