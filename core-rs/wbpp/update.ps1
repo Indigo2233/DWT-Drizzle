@@ -67,6 +67,50 @@ function Test-WritableDirectory([string] $Directory)
     }
 }
 
+function Download-UpdateAsset([string] $Uri, [string] $OutputPath)
+{
+    $webRequestError = $null
+    try
+    {
+        Invoke-WebRequest -Uri $Uri -OutFile $OutputPath -UseBasicParsing -TimeoutSec 60
+        if ((Test-Path -LiteralPath $OutputPath -PathType Leaf) -and
+            (Get-Item -LiteralPath $OutputPath).Length -gt 0)
+        {
+            return
+        }
+    }
+    catch
+    {
+        $webRequestError = $_
+    }
+
+    Remove-Item -LiteralPath $OutputPath -Force -ErrorAction SilentlyContinue
+    $curl = Join-Path $env:SystemRoot "System32\curl.exe"
+    if (Test-Path -LiteralPath $curl -PathType Leaf)
+    {
+        & $curl "--location" "--fail" "--silent" "--show-error" "--retry" "2" `
+            "--retry-delay" "2" "--connect-timeout" "15" "--max-time" "120" `
+            "--ssl-no-revoke" "--output" $OutputPath $Uri
+        if ($LASTEXITCODE -eq 0 -and
+            (Test-Path -LiteralPath $OutputPath -PathType Leaf) -and
+            (Get-Item -LiteralPath $OutputPath).Length -gt 0)
+        {
+            return
+        }
+    }
+
+    Remove-Item -LiteralPath $OutputPath -Force -ErrorAction SilentlyContinue
+    if ($webRequestError)
+    {
+        $detail = $webRequestError.Exception.Message
+    }
+    else
+    {
+        $detail = "curl.exe is unavailable."
+    }
+    throw "Could not download the update asset. $detail"
+}
+
 function Save-State([string] $Path, [hashtable] $State)
 {
     $parent = Split-Path -Parent $Path
@@ -384,7 +428,7 @@ try
     }
     $expectedDigest = $Matches[1].ToLowerInvariant()
     Write-UpdateStatus ("Downloading " + $state.latestReleaseTag + " from " + $state.latestAssetUrl)
-    Invoke-WebRequest -Uri $state.latestAssetUrl -OutFile $archive -UseBasicParsing -TimeoutSec 60
+    Download-UpdateAsset $state.latestAssetUrl $archive
 
     $actualDigest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualDigest -ne $expectedDigest)
