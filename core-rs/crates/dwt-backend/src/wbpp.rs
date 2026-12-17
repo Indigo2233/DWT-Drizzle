@@ -1256,25 +1256,86 @@ fn write_le(path: &Path, values: impl Iterator<Item = [u8; 4]>) -> Result<(), Wb
 }
 
 fn ensure_memory_available(phase: &str, required: u64) -> Result<(), WbppError> {
-    let mut system = sysinfo::System::new();
-    system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
-    check_memory_budget(phase, required, system.available_memory())
+    let memory = system_memory_budget();
+    check_memory_budget(
+        phase,
+        required,
+        memory.physical_available,
+        memory.commit_available,
+        memory.commit_is_exact,
+    )
 }
 
 fn memory_budget_allows(required: u64) -> bool {
-    let mut system = sysinfo::System::new();
-    system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
-    let available = system.available_memory();
+    let memory = system_memory_budget();
+    // Keep all input frames resident only when physical RAM can hold them.
+    // Commit headroom may include a page file and is unsuitable for that choice.
+    let available = memory.physical_available;
     available > 0 && required <= available - available / 8
 }
 
-fn check_memory_budget(phase: &str, required: u64, available: u64) -> Result<(), WbppError> {
-    if available > 0 && required > available - available / 8 {
+#[derive(Debug, Clone, Copy)]
+struct SystemMemoryBudget {
+    physical_available: u64,
+    commit_available: u64,
+    commit_is_exact: bool,
+}
+
+impl SystemMemoryBudget {
+    fn allocation_limit(self) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            if self.commit_is_exact {
+                Some(self.commit_available)
+            } else if self.physical_available == 0 && self.commit_available == 0 {
+                None
+            } else {
+                Some(self.physical_available.max(self.commit_available))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            (self.physical_available > 0).then_some(self.physical_available)
+        }
+    }
+}
+
+fn system_memory_budget() -> SystemMemoryBudget {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram().with_swap());
+    SystemMemoryBudget {
+        physical_available: system.available_memory(),
+        // On Windows, sysinfo derives free_swap from the system commit limit
+        // and commit charge. It is the memory that new virtual allocations can
+        // still commit once the page file is in use. Before that point it only
+        // reports page-file capacity, so callers fall back to physical memory.
+        commit_available: system.free_swap(),
+        commit_is_exact: system.total_swap() > 0 && system.used_swap() > 0,
+    }
+}
+
+fn check_memory_budget(
+    phase: &str,
+    required: u64,
+    physical_available: u64,
+    commit_available: u64,
+    commit_is_exact: bool,
+) -> Result<(), WbppError> {
+    let memory = SystemMemoryBudget {
+        physical_available,
+        commit_available,
+        commit_is_exact,
+    };
+    if memory
+        .allocation_limit()
+        .is_some_and(|available| required > available - available / 8)
+    {
         const GIB: f64 = 1_073_741_824.0;
         return Err(WbppError::Message(format!(
-            "Insufficient memory for {phase}: estimated {:.2} GiB, {:.2} GiB currently available. Reduce the light group size or Drizzle scale.",
+            "Insufficient memory for {phase}: estimated {:.2} GiB, {:.2} GiB physical and {:.2} GiB commit memory available. Reduce the light group size or Drizzle scale.",
             required as f64 / GIB,
-            available as f64 / GIB,
+            physical_available as f64 / GIB,
+            commit_available as f64 / GIB,
         )));
     }
     Ok(())
@@ -1300,9 +1361,20 @@ mod tests {
     #[test]
     fn memory_budget_reserves_headroom() {
         const GIB: u64 = 1 << 30;
-        assert!(check_memory_budget("test allocation", 7 * GIB, 8 * GIB).is_ok());
-        assert!(check_memory_budget("test allocation", 7 * GIB + 1, 8 * GIB).is_err());
-        assert!(check_memory_budget("test allocation", GIB, 0).is_ok());
+        assert!(check_memory_budget("test allocation", 7 * GIB, 8 * GIB, 0, false).is_ok());
+        assert!(check_memory_budget("test allocation", 7 * GIB + 1, 8 * GIB, 0, false).is_err());
+        assert!(check_memory_budget("test allocation", GIB, 0, 0, false).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn memory_budget_uses_windows_commit_headroom() {
+        const GIB: u64 = 1 << 30;
+        assert!(check_memory_budget("test allocation", 2 * GIB, GIB, 8 * GIB, false).is_ok());
+        assert!(check_memory_budget("test allocation", 2 * GIB, 8 * GIB, GIB, false).is_ok());
+        assert!(check_memory_budget("test allocation", 2 * GIB, 8 * GIB, GIB, true).is_err());
+        assert!(check_memory_budget("test allocation", GIB, 8 * GIB, 0, true).is_err());
+        assert!(check_memory_budget("test allocation", 8 * GIB, 8 * GIB, GIB, true).is_err());
     }
 
     #[test]
