@@ -15,6 +15,8 @@
       let fieldCorrection;
       let autoCrop;
       let autoUpdate;
+      let noiseNormalized;
+      let largeScaleRejection;
       let pages = [ "Stack", "PWS", "R field" ];
       for ( let pageIndex = 0; pageIndex < pages.length; ++pageIndex )
       {
@@ -101,6 +103,21 @@
             quality.add( fieldCorrection );
             quality.addStretch();
             page.sizer.add( quality );
+
+            noiseNormalized = new CheckBox( page );
+            noiseNormalized.text = "Normalize rejection by frame noise";
+            noiseNormalized.toolTip = "Divide each frame's rejection residual by that frame's measured background noise.";
+            noiseNormalized.checked = config.noiseNormalizedRejection;
+            largeScaleRejection = new CheckBox( page );
+            largeScaleRejection.text = "Reject large-scale linear structures";
+            largeScaleRejection.toolTip = "Detect and subtract faint straight structures after stacking, with single-frame validation when multiple frames are available.";
+            largeScaleRejection.checked = config.largeScaleRejection;
+            let rejectionQuality = new HorizontalSizer;
+            rejectionQuality.spacing = 12;
+            rejectionQuality.add( noiseNormalized );
+            rejectionQuality.add( largeScaleRejection );
+            rejectionQuality.addStretch();
+            page.sizer.add( rejectionQuality );
          }
          page.sizer.addStretch();
          tabs.addPage( page, title );
@@ -135,6 +152,8 @@
          settings.drizzleEnabled = drizzle.checked;
          settings.autoRejectFrames = autoReject.checked;
          settings.fieldCorrection = fieldCorrection.checked;
+         settings.noiseNormalizedRejection = noiseNormalized.checked;
+         settings.largeScaleRejection = largeScaleRejection.checked;
          settings.autoCrop = autoCrop.checked;
          settings.autoUpdate = autoUpdate.checked;
          try

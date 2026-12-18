@@ -30,6 +30,45 @@ impl PwsWeights {
         self.log_clarity.len()
     }
 
+    fn share_limit(&self) -> Option<f64> {
+        let cap = f64::from(self.config.max_share);
+        let count = self.frame_count();
+        if count <= 1 || cap <= 0.0 || cap >= 1.0 {
+            return None;
+        }
+        let minimum_share = 1.0 / count as f64;
+        if cap + 1.0e-12 < minimum_share {
+            return None;
+        }
+        if cap <= minimum_share + 1.0e-12 {
+            return Some(0.0);
+        }
+        Some(0.5 * (((count - 1) as f64 * cap / (1.0 - cap)).ln()))
+    }
+
+    fn weight_for_region(&self, frame_index: usize, region_score: f32) -> BackendResult<f64> {
+        let r = f64::from(region_score.clamp(0.0, 1.0));
+        let mut exponent =
+            f64::from(self.config.clarity_exponent) * r * self.log_clarity[frame_index]
+                + (f64::from(self.config.snr_exponent) * (1.0 - r)
+                    + f64::from(self.config.detail_snr) * r)
+                    * self.log_snr[frame_index]
+                + f64::from(self.config.flux_power) * self.log_flux[frame_index]
+                + f64::from(self.config.sharp_weight) * self.log_clarity[frame_index];
+        if let Some(limit) = self.share_limit() {
+            exponent = exponent.clamp(-limit, limit);
+        }
+        let weight = exponent.exp();
+        if weight.is_finite() && weight > 0.0 {
+            Ok(weight)
+        } else {
+            Err(BackendError::InvalidValue {
+                name: "weight",
+                value: weight as f32,
+            })
+        }
+    }
+
     /// Raw PWS weight for one frame at a scalar region score R.
     ///
     /// The weight is `C^(A R + sharp_w) * S^(B (1-R) + beta R) * T^p`.
@@ -48,23 +87,7 @@ impl PwsWeights {
                 value: region_score,
             });
         }
-        let r = region_score.clamp(0.0, 1.0);
-        let r = f64::from(r);
-        let exponent = f64::from(self.config.clarity_exponent) * r * self.log_clarity[frame_index]
-            + (f64::from(self.config.snr_exponent) * (1.0 - r)
-                + f64::from(self.config.detail_snr) * r)
-                * self.log_snr[frame_index]
-            + f64::from(self.config.flux_power) * self.log_flux[frame_index]
-            + f64::from(self.config.sharp_weight) * self.log_clarity[frame_index];
-        let weight = exponent.exp();
-        if weight.is_finite() && weight > 0.0 {
-            Ok(weight)
-        } else {
-            Err(BackendError::InvalidValue {
-                name: "weight",
-                value: weight as f32,
-            })
-        }
+        self.weight_for_region(frame_index, region_score)
     }
 
     /// Per-frame weights normalized so their mean is one.
@@ -142,34 +165,25 @@ pub fn derive_pws_weights(
         log_flux.push(finite_positive("flux", flux / median_flux)?.ln());
     }
 
-    let mut normalized_detail = Vec::with_capacity(metrics.len());
-    let mut normalized_background = Vec::with_capacity(metrics.len());
-    for index in 0..metrics.len() {
-        normalized_detail.push(
-            (f64::from(config.clarity_exponent) * log_clarity[index]
-                + f64::from(config.detail_snr) * log_snr[index]
-                + f64::from(config.flux_power) * log_flux[index]
-                + f64::from(config.sharp_weight) * log_clarity[index])
-                .exp(),
-        );
-        normalized_background.push(
-            (f64::from(config.snr_exponent) * log_snr[index]
-                + f64::from(config.flux_power) * log_flux[index]
-                + f64::from(config.sharp_weight) * log_clarity[index])
-                .exp(),
-        );
-    }
-    normalize_mean(&mut normalized_detail)?;
-    normalize_mean(&mut normalized_background)?;
-
-    Ok(PwsWeights {
+    let mut weights = PwsWeights {
         config,
         log_clarity,
         log_snr,
         log_flux,
-        normalized_detail,
-        normalized_background,
-    })
+        normalized_detail: Vec::with_capacity(metrics.len()),
+        normalized_background: Vec::with_capacity(metrics.len()),
+    };
+    let mut normalized_detail = Vec::with_capacity(metrics.len());
+    let mut normalized_background = Vec::with_capacity(metrics.len());
+    for index in 0..metrics.len() {
+        normalized_detail.push(weights.weight_for_region(index, 1.0)?);
+        normalized_background.push(weights.weight_for_region(index, 0.0)?);
+    }
+    normalize_mean(&mut normalized_detail)?;
+    normalize_mean(&mut normalized_background)?;
+    weights.normalized_detail = normalized_detail;
+    weights.normalized_background = normalized_background;
+    Ok(weights)
 }
 
 /// Result of one aligned PWS stack.
@@ -191,6 +205,7 @@ pub fn stack_aligned(
     region_scores: &[f32],
     weights: &PwsWeights,
     rejection: RejectionConfig,
+    frame_noise: Option<&[f32]>,
 ) -> BackendResult<StackResult> {
     rejection.validate()?;
     let first = frames.first().ok_or(BackendError::EmptyFrames)?;
@@ -210,6 +225,7 @@ pub fn stack_aligned(
             actual: region_scores.len(),
         });
     }
+    let frame_sigmas = rejection_sigmas(frames.len(), frame_noise, rejection.noise_normalized)?;
 
     let mut output = vec![0.0_f32; shape.pixel_count()];
     let mut neff = vec![0.0_f32; shape.pixel_count()];
@@ -217,8 +233,14 @@ pub fn stack_aligned(
     let mut rejected_total = 0_u64;
     let mut sample_total = 0_u64;
     let mut values = Vec::with_capacity(frames.len());
+    let mut valid_indices = Vec::with_capacity(frames.len());
+    let mut signed_normalized = Vec::with_capacity(frames.len());
+    let mut normalized_deviations = Vec::with_capacity(frames.len());
     let mut deviations = Vec::with_capacity(frames.len());
     let mut keep = vec![true; frames.len()];
+    let mut bad = vec![false; frames.len()];
+    let mut closest_deviations = vec![f64::INFINITY; frames.len()];
+    let mut scratch = Vec::with_capacity(frames.len());
     let mut raw_weights = vec![0.0_f64; frames.len()];
 
     let mut detail_allowance = if rejection.sigma_multiplier > 0.0 {
@@ -249,12 +271,13 @@ pub fn stack_aligned(
         }
 
         values.clear();
-        deviations.clear();
+        valid_indices.clear();
         keep.fill(true);
-        for frame in frames {
+        for (frame_index, frame) in frames.iter().enumerate() {
             let value = frame.value_at(pixel_index);
             if value.is_finite() {
                 values.push(value);
+                valid_indices.push(frame_index);
             }
         }
         sample_total += values.len() as u64;
@@ -265,31 +288,93 @@ pub fn stack_aligned(
         let anchor = median_f32(&values).ok_or(BackendError::EmptyPixels)?;
         let signal = (anchor - rejection.sky).max(0.0);
         if rejection.sigma_multiplier > 0.0 && values.len() >= 3 {
-            for value in &values {
-                deviations.push((*value - anchor).abs());
+            bad.fill(false);
+            closest_deviations.fill(f64::INFINITY);
+            signed_normalized.clear();
+            normalized_deviations.clear();
+            deviations.clear();
+            for &frame_index in &valid_indices {
+                let sigma = frame_sigmas[frame_index].max(1.0e-12);
+                let value = frames[frame_index].value_at(pixel_index);
+                let normalized = (f64::from(value) - f64::from(anchor)) / sigma;
+                signed_normalized.push(normalized);
+                normalized_deviations.push(normalized.abs());
+                deviations.push(normalized.abs() as f32);
+                closest_deviations[frame_index] = normalized.abs();
             }
             let mad = median_f32(&deviations).ok_or(BackendError::EmptyPixels)?;
-            let mut rejected = 0_usize;
-            for (frame_index, frame) in frames.iter().enumerate() {
-                let value = frame.value_at(pixel_index);
-                let threshold = rejection.sigma_multiplier * 1.4826 * mad
-                    + detail_allowance[frame_index] * region_score.max(0.0) * signal;
-                if value.is_finite() && (value - anchor).abs() > threshold {
-                    keep[frame_index] = false;
-                    rejected += 1;
+            let k = f64::from(rejection.sigma_multiplier);
+            let normalized_mad = 1.4826 * f64::from(mad);
+            if region_score < 0.1 {
+                scratch.clear();
+                scratch.extend(signed_normalized.iter().copied());
+                let baseline = linear_quantile_f64(&mut scratch, 0.25).unwrap_or(0.0);
+                scratch.clear();
+                scratch.extend(
+                    signed_normalized
+                        .iter()
+                        .map(|value| (*value - baseline).abs()),
+                );
+                let spread = median_f64_slice(&mut scratch).unwrap_or(0.0) * 1.4826;
+                let threshold = baseline + k * spread.max(1.0e-12);
+                let mut rejected = 0_usize;
+                for (slot, &frame_index) in valid_indices.iter().enumerate() {
+                    if signed_normalized[slot] > threshold {
+                        bad[frame_index] = true;
+                        rejected += 1;
+                    }
+                }
+                if rejected as f64 > 0.8 * frames.len() as f64 {
+                    bad.fill(false);
+                }
+            } else {
+                for (slot, &frame_index) in valid_indices.iter().enumerate() {
+                    let sigma = frame_sigmas[frame_index].max(1.0e-12);
+                    let threshold = k * normalized_mad
+                        + f64::from(detail_allowance[frame_index])
+                            * f64::from(region_score.max(0.0))
+                            * f64::from(signal)
+                            / sigma;
+                    if normalized_deviations[slot] > threshold {
+                        bad[frame_index] = true;
+                    }
                 }
             }
-            let expected_false = frames.len() as f64
+            let rejected = valid_indices
+                .iter()
+                .filter(|&&frame_index| bad[frame_index])
+                .count();
+            let upper = valid_indices
+                .iter()
+                .filter(|&&frame_index| {
+                    bad[frame_index] && frames[frame_index].value_at(pixel_index) > anchor
+                })
+                .count();
+            let lower = rejected - upper;
+            let frame_count = frames.len() as f64;
+            let expected_false = frame_count
                 * f64::from(erf_complement(
                     rejection.sigma_multiplier / std::f32::consts::SQRT_2,
                 ));
-            let gate = (rejection.max_fraction * frames.len() as f32).max(1.0);
-            let excess = (rejected as f64 - expected_false).max(0.0);
-            if excess > f64::from(gate) {
-                keep.fill(true);
-                rejected = 0;
+            let gate = f64::from((rejection.max_fraction * frames.len() as f32).max(1.0));
+            let gate_ok = rejected as f64 - expected_false <= gate;
+            let single_sided = lower as f64 <= 0.05 * frame_count
+                && upper as f64 - expected_false <= 0.7 * frame_count;
+            if rejected > 0 && (gate_ok || single_sided) {
+                for &frame_index in &valid_indices {
+                    if bad[frame_index] {
+                        keep[frame_index] = false;
+                    }
+                }
+                if valid_indices.iter().all(|&frame_index| !keep[frame_index]) {
+                    if let Some(&closest) = valid_indices.iter().min_by(|&&left, &&right| {
+                        closest_deviations[left].total_cmp(&closest_deviations[right])
+                    }) {
+                        keep[closest] = true;
+                    }
+                }
+                rejected_total += rejected as u64;
             }
-            rejected_total += rejected as u64;
         }
 
         let mut numerator = 0.0_f64;
@@ -331,6 +416,68 @@ pub fn stack_aligned(
     })
 }
 
+pub(crate) fn rejection_sigmas(
+    frame_count: usize,
+    frame_noise: Option<&[f32]>,
+    noise_normalized: bool,
+) -> BackendResult<Vec<f64>> {
+    if !noise_normalized {
+        return Ok(vec![1.0; frame_count]);
+    }
+    let Some(frame_noise) = frame_noise else {
+        return Ok(vec![1.0; frame_count]);
+    };
+    if frame_noise.len() != frame_count {
+        return Err(BackendError::BufferLengthMismatch {
+            name: "frame_noise",
+            expected: frame_count,
+            actual: frame_noise.len(),
+        });
+    }
+    frame_noise
+        .iter()
+        .map(|&noise| {
+            if noise.is_finite() && noise > 0.0 {
+                Ok(f64::from(noise))
+            } else {
+                Err(BackendError::InvalidValue {
+                    name: "frame_noise",
+                    value: noise,
+                })
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn median_f64_slice(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values.get(middle).copied()
+    } else {
+        let left = values.get(middle - 1)?;
+        let right = values.get(middle)?;
+        Some((left + right) * 0.5)
+    }
+}
+
+pub(crate) fn linear_quantile_f64(values: &mut [f64], quantile: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable_by(f64::total_cmp);
+    let rank = (values.len() - 1) as f64 * quantile.clamp(0.0, 1.0);
+    let lower = rank.floor() as usize;
+    let upper = rank.ceil() as usize;
+    let fraction = rank - lower as f64;
+    let low = values.get(lower).copied()?;
+    let high = values.get(upper).copied().unwrap_or(low);
+    Some(low + (high - low) * fraction)
+}
+
 fn estimate_detail_allowance(
     frames: &[Frame],
     region_scores: &[f32],
@@ -338,6 +485,8 @@ fn estimate_detail_allowance(
     values: &mut Vec<f32>,
     deviations: &mut Vec<f32>,
 ) -> BackendResult<Vec<f32>> {
+    // Ratios stay in raw signal units; the rejection threshold divides them
+    // by each frame's noise sigma once when noise-normalized rejection is on.
     frames.first().ok_or(BackendError::EmptyFrames)?;
     let mut ratios_by_frame: Vec<Vec<f32>> = vec![Vec::new(); frames.len()];
     for (pixel_index, region_score) in region_scores.iter().copied().enumerate() {

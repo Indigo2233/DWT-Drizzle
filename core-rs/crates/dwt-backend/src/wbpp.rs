@@ -174,6 +174,10 @@ pub struct WbppRunResult {
     pub chained_frames: usize,
     pub adjusted_frames: usize,
     pub sharp_reference_frames: usize,
+    #[serde(default)]
+    pub large_scale_structures: usize,
+    #[serde(default)]
+    pub large_scale_pixels: usize,
     pub warnings: Vec<String>,
 }
 
@@ -189,6 +193,14 @@ pub struct WbppOptions {
     pub sharp_weight: f32,
     pub rejection_sigma: f32,
     pub rejection_fraction: f32,
+    #[serde(default = "default_max_share")]
+    pub max_share: f32,
+    #[serde(default = "default_noise_normalized_rejection")]
+    pub noise_normalized_rejection: bool,
+    #[serde(default = "default_large_scale_rejection")]
+    pub large_scale_rejection: bool,
+    #[serde(default = "default_large_scale_frame_gate")]
+    pub large_scale_frame_gate: bool,
     pub drizzle_scale: f32,
     pub drizzle_pixfrac: f32,
     #[serde(default = "default_registration_stars")]
@@ -235,6 +247,10 @@ impl Default for WbppOptions {
             sharp_weight: 0.0,
             rejection_sigma: 3.5,
             rejection_fraction: 1.0 / 3.0,
+            max_share: default_max_share(),
+            noise_normalized_rejection: default_noise_normalized_rejection(),
+            large_scale_rejection: default_large_scale_rejection(),
+            large_scale_frame_gate: default_large_scale_frame_gate(),
             drizzle_scale: 2.0,
             drizzle_pixfrac: 1.0,
             registration_stars: default_registration_stars(),
@@ -267,6 +283,22 @@ impl WbppOptions {
 }
 
 fn default_allow_missing_xdrz() -> bool {
+    true
+}
+
+fn default_max_share() -> f32 {
+    0.25
+}
+
+fn default_noise_normalized_rejection() -> bool {
+    true
+}
+
+fn default_large_scale_rejection() -> bool {
+    true
+}
+
+fn default_large_scale_frame_gate() -> bool {
     true
 }
 
@@ -494,9 +526,15 @@ pub fn validate_request(request: &WbppCommand) -> Result<(), WbppError> {
         sigma_multiplier: request.options.rejection_sigma,
         max_fraction: request.options.rejection_fraction,
         sky: 0.0,
+        ..crate::config::RejectionConfig::default()
     }
     .validate()
     .map_err(|error| WbppError::Message(error.to_string()))?;
+    if !options.max_share.is_finite() || !(0.0..1.0).contains(&options.max_share) {
+        return Err(WbppError::Message(
+            "invalid single-frame weight share cap".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -655,6 +693,7 @@ pub fn run_calibrated_pws_with_progress(
         snr_clip: request.options.snr_clip,
         flux_power: request.options.flux_power,
         sharp_weight: request.options.sharp_weight,
+        max_share: request.options.max_share,
     };
     let seeds: Vec<_> = usable
         .iter()
@@ -918,6 +957,7 @@ pub fn run_calibrated_pws_with_progress(
     progress("Measuring reference and building R field", 1, 1);
     drop(reference_for_r);
     let region_scores = region_field.pixels();
+    let frame_noise: Vec<f32> = metrics.iter().map(|metric| metric.noise).collect();
     let result = crate::drizzle::stack_winsorized(
         crate::backend::SimilarityDrizzleRequest {
             frames: &frames,
@@ -931,7 +971,11 @@ pub fn run_calibrated_pws_with_progress(
             sigma_multiplier: request.options.rejection_sigma,
             max_fraction: request.options.rejection_fraction,
             sky,
+            noise_normalized: request.options.noise_normalized_rejection,
+            large_scale: request.options.large_scale_rejection,
+            large_scale_frame_gate: request.options.large_scale_frame_gate,
         },
+        Some(frame_noise.as_slice()),
         request.options.stack_workers,
         &corrections,
         |done, total| progress("Drizzle stacking (rows)", done, total),
@@ -1009,6 +1053,8 @@ pub fn run_calibrated_pws_with_progress(
         chained_frames: registration_counts.chained,
         adjusted_frames: registration_counts.adjusted,
         sharp_reference_frames: sharp_frames.len(),
+        large_scale_structures: result.large_scale_structures,
+        large_scale_pixels: result.large_scale_pixels,
         warnings,
     })
 }
@@ -1431,6 +1477,25 @@ mod tests {
             catalog.iter().map(|star| star.peak).fold(0.0, f64::max),
             1.0
         );
+    }
+
+    #[test]
+    fn legacy_options_receive_new_rejection_defaults() {
+        let mut value = serde_json::to_value(WbppOptions::default()).expect("options");
+        let object = value.as_object_mut().expect("object");
+        for key in [
+            "max_share",
+            "noise_normalized_rejection",
+            "large_scale_rejection",
+            "large_scale_frame_gate",
+        ] {
+            object.remove(key);
+        }
+        let parsed: WbppOptions = serde_json::from_value(value).expect("legacy options");
+        assert_eq!(parsed.max_share, 0.25);
+        assert!(parsed.noise_normalized_rejection);
+        assert!(parsed.large_scale_rejection);
+        assert!(parsed.large_scale_frame_gate);
     }
 
     #[test]

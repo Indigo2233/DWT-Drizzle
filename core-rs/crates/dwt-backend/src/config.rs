@@ -15,6 +15,9 @@ pub struct PwsConfig {
     pub flux_power: f32,
     /// Additional global clarity exponent.
     pub sharp_weight: f32,
+    /// Maximum share of the local PWS weight any single frame may receive.
+    /// Zero disables the cap.
+    pub max_share: f32,
 }
 
 impl Default for PwsConfig {
@@ -26,6 +29,7 @@ impl Default for PwsConfig {
             snr_clip: 3.0,
             flux_power: 0.0,
             sharp_weight: 0.0,
+            max_share: 0.25,
         }
     }
 }
@@ -44,6 +48,12 @@ impl PwsConfig {
                 return Err(BackendError::InvalidValue { name, value });
             }
         }
+        if !self.max_share.is_finite() || !(0.0..1.0).contains(&self.max_share) {
+            return Err(BackendError::InvalidValue {
+                name: "max_share",
+                value: self.max_share,
+            });
+        }
         Ok(())
     }
 }
@@ -57,6 +67,12 @@ pub struct RejectionConfig {
     pub max_fraction: f32,
     /// Sky level used to measure the detail-signal allowance.
     pub sky: f32,
+    /// Normalize each frame's rejection residuals by that frame's noise sigma.
+    pub noise_normalized: bool,
+    /// Enable large-scale straight-structure rejection after stacking.
+    pub large_scale: bool,
+    /// Require single-frame evidence before subtracting a large-scale structure.
+    pub large_scale_frame_gate: bool,
 }
 
 impl Default for RejectionConfig {
@@ -65,6 +81,9 @@ impl Default for RejectionConfig {
             sigma_multiplier: 3.5,
             max_fraction: 1.0 / 3.0,
             sky: 0.0,
+            noise_normalized: true,
+            large_scale: true,
+            large_scale_frame_gate: true,
         }
     }
 }

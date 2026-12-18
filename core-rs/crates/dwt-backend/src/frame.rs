@@ -124,6 +124,17 @@ impl Frame {
         }
     }
 
+    /// Mutable owned pixels. The output raster is always owned and unscaled.
+    pub(crate) fn pixels_mut(&mut self) -> &mut [f32] {
+        if self.scale != 1.0 || self.offset != 0.0 {
+            panic!("adjusted frame pixels must be accessed through value_at or to_vec_adjusted");
+        }
+        match &mut self.storage {
+            FrameStorage::Owned(pixels) => pixels,
+            FrameStorage::Mapped(_) => panic!("mapped frames are read-only"),
+        }
+    }
+
     /// Pixel value with exposure scaling and sky-offset metadata applied.
     pub fn value_at(&self, index: usize) -> f32 {
         let raw = match &self.storage {

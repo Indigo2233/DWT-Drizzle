@@ -290,6 +290,10 @@ function makeDwtRequest( engine, outputDirectory, width, height, config )
          sharp_weight: config.sharpWeight,
          rejection_sigma: config.rejectionSigma,
          rejection_fraction: config.rejectionFraction,
+         max_share: config.maxShare,
+         noise_normalized_rejection: config.noiseNormalizedRejection,
+         large_scale_rejection: config.largeScaleRejection,
+         large_scale_frame_gate: config.largeScaleFrameGate,
          drizzle_scale: config.drizzleEnabled ? config.drizzleScale : 1.0,
          drizzle_pixfrac: config.drizzleEnabled ? config.drizzlePixfrac : 1.0,
          registration_stars: config.registrationStars,
@@ -372,6 +376,14 @@ function executeDwtGroup(
       + ", rejected by frame quality " + ( resultJson.quality_rejected_frames ?? 0 )
       + ", sharp reference " + resultJson.sharp_reference_frames + ")";
    env.params.processLogger.addMessage( frameSummary );
+   if ( ( resultJson.large_scale_structures ?? 0 ) > 0 )
+   {
+      let largeScaleSummary = "DWT-Drizzle large-scale rejection removed "
+         + resultJson.large_scale_structures + " structure(s), "
+         + ( resultJson.large_scale_pixels ?? 0 ) + " pixel(s) for " + groupName;
+      console.noteln( "* " + largeScaleSummary );
+      env.params.processLogger.addMessage( largeScaleSummary );
+   }
    if ( resultJson.field_corrected_frames > 0 )
    {
       let correctionSummary = "DWT-Drizzle field correction in " + resultJson.field_corrected_frames
@@ -783,6 +795,9 @@ function readDwtConfiguration( engine, strictProject, reportWarnings = true )
       excludeFrames: [],
       autoRejectFrames: true,
       fieldCorrection: true,
+      noiseNormalizedRejection: true,
+      largeScaleRejection: true,
+      largeScaleFrameGate: true,
       drizzleEnabled: true,
       autoCrop: true,
       autoUpdate: true,
@@ -857,6 +872,12 @@ function applyDwtConfiguration( config, parsed )
       config.autoRejectFrames = parsed.autoRejectFrames;
    if ( typeof parsed.fieldCorrection == "boolean" )
       config.fieldCorrection = parsed.fieldCorrection;
+   if ( typeof parsed.noiseNormalizedRejection == "boolean" )
+      config.noiseNormalizedRejection = parsed.noiseNormalizedRejection;
+   if ( typeof parsed.largeScaleRejection == "boolean" )
+      config.largeScaleRejection = parsed.largeScaleRejection;
+   if ( typeof parsed.largeScaleFrameGate == "boolean" )
+      config.largeScaleFrameGate = parsed.largeScaleFrameGate;
    if ( typeof parsed.drizzleEnabled == "boolean" )
       config.drizzleEnabled = parsed.drizzleEnabled;
    if ( typeof parsed.autoCrop == "boolean" )
@@ -909,6 +930,9 @@ function dwtNumericSettings()
          hint: "Enter an additional global clarity exponent. Zero disables it." },
       { page: "PWS", key: "rejectionFraction", label: "Max rejected fraction", initial: 1.0 / 3.0,
          valid: v => v >= 0 && v <= 1, hint: "Enter a fraction from 0 to 1." },
+      { page: "PWS", key: "maxShare", label: "Single-frame share cap", initial: 0.25,
+         valid: v => v >= 0 && v < 1,
+         hint: "Enter 0 to disable, or a fraction below 1. A value of 0.25 limits any frame to 25% of the local PWS weight." },
       { page: "PWS", key: "stackWorkers", label: "Stacking workers", initial: 0,
          valid: v => Number.isInteger( v ) && v >= 0 && v <= 8, hint: "Enter 0 to 8. Zero selects up to eight workers automatically." },
       { page: "R field", key: "rFieldBlur", label: "Blur σ (px)", initial: 0, valid: v => v >= 0 && v <= 20,

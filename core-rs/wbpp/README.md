@@ -140,7 +140,11 @@ WBPP provides the input files, output directory, filter groups, and debayering.
 | `excludeFrames` | `[]` | Legacy JSON setting for paths to omit before raster export. |
 | `referenceFrames` | `0` | Number of sharp registered frames used for the median reference. Zero uses up to eight. |
 | `rejectionSigma` | `3.5` | Rejection threshold multiplier. Zero disables rejection. |
-| `rejectionFraction` | `1/3` | Maximum rejected fraction at a pixel. If more samples are flagged, the stack keeps all samples at that pixel. |
+| `rejectionFraction` | `1/3` | Maximum rejected fraction at a pixel. Single-sided upper outliers may use up to 70%; otherwise, if more samples are flagged, the stack keeps all samples at that pixel. |
+| `maxShare` | `0.25` | Maximum PWS weight share of any single frame. The total log weight is clamped symmetrically. Zero disables the cap. If the requested share is below the minimum achievable `1/N`, the cap is skipped. |
+| `noiseNormalizedRejection` | `true` | Normalize each frame's rejection residual and detail allowance by that frame's measured background noise. |
+| `largeScaleRejection` | `true` | After stacking, detect and additively subtract faint straight structures such as residual satellite trails. Requires `rejectionSigma > 0` and at least three integrated frames. |
+| `largeScaleFrameGate` | `true` | Validate each large-scale structure in a subset of input frames before subtraction. |
 | `stackWorkers` | `0` | Drizzle worker limit, up to eight. Zero uses the automatic limit. |
 | `snrExponent`, `snrClip` | `2`, `3` | Background SNR exponent B and SNR weight clipping bound. |
 | `detailSnr`, `fluxPower`, `sharpWeight` | `0`, `0`, `0` | Detail SNR exponent β, flux exponent and global sharpness exponent. |
@@ -183,11 +187,18 @@ at least 5 matching stars and rejects a frame when its median major/minor axis
 ratio exceeds 1.4 times the lower-half group baseline, with a minimum limit of
 1.50. The process log identifies each rejected frame and reports separate
 registration and integration counts. On the Drizzle grid, pixel rejection uses
-a per-64-row-band P99.9 detail allowance estimated from matched star-core
-pixels, while retaining hot-pixel rejection under the configured sigma
-multiplier and maximum rejected fraction. XDRZ 1.0 matrices map reference to
-source. All `.f32le` and `.u32le` files are removed after the XISF products have
-been written. The group directory retains `wbpp-request.json` and
+per-frame noise normalization, a per-64-row-band P99.9 detail allowance
+estimated from matched star-core pixels, and hot-pixel rejection under the
+configured sigma multiplier and maximum rejected fraction. Sky-region pixels
+(`R < 0.1`) use a 25th-percentile baseline and reject upper-side excess only;
+single-sided outliers may pass the normal rejection fraction gate up to 70% of
+the frames. The PWS weight exponent is clamped so one frame cannot exceed the
+configured share. After stacking, large-scale structure rejection detects
+faint straight features, validates them against sampled frames unless disabled,
+and subtracts their measured band profile. The result JSON records
+`large_scale_structures` and `large_scale_pixels`. XDRZ 1.0 matrices map
+reference to source. All `.f32le` and `.u32le` files are removed after the XISF
+products have been written. The group directory retains `wbpp-request.json` and
 `dwt-result.json` for diagnostics.
 
 ```text
@@ -218,8 +229,11 @@ The WBPP pipeline-builder currently:
    When neighbor-frame recovery succeeds, the backend can refine those
    transforms with weighted least squares. It builds the R field from the
    median of the sharpest registered frames, then applies PWS with
-   Winsorized rejection on the Drizzle grid using band-level P99.9 detail
-   allowances.
+   Winsorized rejection on the Drizzle grid using per-frame noise
+   normalization, band-level P99.9 detail allowances, sky-region one-sided
+   rejection, and the single-frame share cap. A final large-scale structure
+   rejection pass removes residual straight trails after optional frame-domain
+   validation.
 4. Loads the Rust output raster and saves the full master to
    `<WBPP output>/master/master_dwt_<group>~<group-id-hash>.xisf`.
 5. Builds a valid coverage mask for every channel, intersects all masks that

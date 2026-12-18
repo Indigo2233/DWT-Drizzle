@@ -56,6 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sigma_multiplier: 0.0,
                 ..RejectionConfig::default()
             },
+            frame_noise: None,
         })?;
         black_box(&result);
         stack_ms.push(start.elapsed().as_secs_f64() * 1000.0);
@@ -66,6 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             region_scores: region_scores.as_slice(),
             weights: &weights,
             rejection: RejectionConfig::default(),
+            frame_noise: None,
         })?;
         black_box(&result);
         rejection_stack_ms.push(start.elapsed().as_secs_f64() * 1000.0);

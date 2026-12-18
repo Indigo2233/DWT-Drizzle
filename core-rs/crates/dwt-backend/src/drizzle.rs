@@ -5,6 +5,7 @@ use crate::geometry::SimilarityTransform;
 use crate::pws::{PwsWeights, validate_frame_set};
 use crate::register::FieldCorrection;
 
+mod lsp;
 mod rejection;
 pub(crate) use rejection::{MAX_STACK_WORKERS, stack_winsorized};
 
@@ -146,6 +147,8 @@ pub struct DrizzleResult {
     pub neff: Vec<f32>,
     pub coverage: Vec<f32>,
     pub frame_count: Vec<u32>,
+    pub large_scale_structures: usize,
+    pub large_scale_pixels: usize,
 }
 
 /// Streaming translation-only drizzle accumulator.
@@ -327,6 +330,8 @@ impl DrizzleAccumulator {
             neff,
             coverage: self.coverage,
             frame_count: self.frame_count,
+            large_scale_structures: 0,
+            large_scale_pixels: 0,
         })
     }
 }
@@ -488,6 +493,26 @@ impl DropProjector {
                 }
             }
         }
+    }
+
+    /// Maps an output pixel index back to a source pixel index, including
+    /// the bounded field correction used by the forward projection.
+    fn canvas_point_to_source(&self, x: f64, y: f64) -> (f64, f64) {
+        let canvas_x = x + 0.5;
+        let canvas_y = y + 0.5;
+        let mut source = self.inverse.apply(canvas_x, canvas_y);
+        if let Some(field) = self.correction {
+            for _ in 0..4 {
+                let row = field.output_row(source.1, self.output_scale);
+                let [dx, dy] = row.at(source.0);
+                source = self.inverse.apply(canvas_x - dx, canvas_y - dy);
+            }
+        }
+        (source.0 - 0.5, source.1 - 0.5)
+    }
+
+    fn source_pixels_per_canvas(&self) -> f64 {
+        self.inverse.scale
     }
 }
 

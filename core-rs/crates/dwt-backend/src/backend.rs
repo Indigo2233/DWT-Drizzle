@@ -14,6 +14,7 @@ pub struct AlignedStackRequest<'a> {
     pub region_scores: &'a [f32],
     pub weights: &'a PwsWeights,
     pub rejection: RejectionConfig,
+    pub frame_noise: Option<&'a [f32]>,
 }
 
 /// Input contract for translation-only drizzle stacking.
@@ -57,6 +58,7 @@ impl Backend for RustBackend {
             request.region_scores,
             request.weights,
             request.rejection,
+            request.frame_noise,
         )
     }
 

@@ -10,7 +10,9 @@ use crate::backend::SimilarityDrizzleRequest;
 use crate::config::RejectionConfig;
 use crate::error::{BackendError, BackendResult};
 use crate::frame::{Frame, ImageShape};
-use crate::pws::{erf_complement, select_median};
+use crate::pws::{
+    erf_complement, linear_quantile_f64, median_f64_slice, rejection_sigmas, select_median,
+};
 use crate::register::FieldCorrection;
 
 const BLOCK: usize = 64;
@@ -124,6 +126,7 @@ pub(crate) fn stack_winsorized(
     request: SimilarityDrizzleRequest<'_>,
     plan: SimilarityCanvasPlan,
     rejection: RejectionConfig,
+    frame_noise: Option<&[f32]>,
     worker_limit: usize,
     corrections: &[Option<FieldCorrection>],
     mut progress: impl FnMut(usize, usize),
@@ -157,6 +160,15 @@ pub(crate) fn stack_winsorized(
     if active.is_empty() {
         return Err(BackendError::EmptyFrames);
     }
+    let all_sigmas = rejection_sigmas(
+        request.frames.len(),
+        frame_noise,
+        rejection.noise_normalized,
+    )?;
+    let frame_sigmas: Vec<f64> = active
+        .iter()
+        .map(|&(frame_index, _)| all_sigmas[frame_index])
+        .collect();
     let mut image = vec![0.0; pixels];
     let mut neff = vec![0.0; pixels];
     let mut coverage = vec![0.0; pixels];
@@ -205,6 +217,7 @@ pub(crate) fn stack_winsorized(
                 plan.width,
                 &active,
                 rejection,
+                &frame_sigmas,
                 band,
                 &mut report_rows,
             )?;
@@ -217,15 +230,24 @@ pub(crate) fn stack_winsorized(
         thread::scope(|scope| -> BackendResult<()> {
             let (sender, receiver) = mpsc::channel();
             let active = &active;
+            let frame_sigmas = &frame_sigmas;
             let handles: Vec<_> = groups
                 .into_iter()
                 .map(|group| {
                     let sender = sender.clone();
                     scope.spawn(move || {
                         for band in group {
-                            stack_band(request, plan.width, active, rejection, band, |rows| {
-                                let _ = sender.send(rows);
-                            })?;
+                            stack_band(
+                                request,
+                                plan.width,
+                                active,
+                                rejection,
+                                frame_sigmas,
+                                band,
+                                |rows| {
+                                    let _ = sender.send(rows);
+                                },
+                            )?;
                         }
                         Ok(())
                     })
@@ -242,11 +264,27 @@ pub(crate) fn stack_winsorized(
         })?;
     }
 
+    let mut image = Frame::new(plan.width, plan.height, image)?;
+    let mut large_scale_structures = 0;
+    let mut large_scale_pixels = 0;
+    if rejection.large_scale && rejection.sigma_multiplier > 0.0 && active.len() >= 3 {
+        let report = super::lsp::process_image(
+            &mut image,
+            &active,
+            request.frames,
+            frame_noise,
+            rejection.large_scale_frame_gate,
+        );
+        large_scale_structures = report.structures;
+        large_scale_pixels = report.pixels;
+    }
     Ok(DrizzleResult {
-        image: Frame::new(plan.width, plan.height, image)?,
+        image,
         neff,
         coverage,
         frame_count,
+        large_scale_structures,
+        large_scale_pixels,
     })
 }
 
@@ -255,6 +293,7 @@ fn stack_band(
     width: usize,
     active: &[(usize, DropProjector)],
     rejection: RejectionConfig,
+    frame_sigmas: &[f64],
     band: OutputBand<'_>,
     mut rows_done: impl FnMut(usize),
 ) -> BackendResult<()> {
@@ -280,15 +319,22 @@ fn stack_band(
     } else {
         0.0
     };
-    let expected =
-        active.len() as f32 * erf_complement(rejection.sigma_multiplier / std::f32::consts::SQRT_2);
-    let gate = (rejection.max_fraction * active.len() as f32).max(1.0) + expected;
+    let frame_total = active.len() as f64;
+    let expected = frame_total
+        * f64::from(erf_complement(
+            rejection.sigma_multiplier / std::f32::consts::SQRT_2,
+        ));
+    let gate = f64::from((rejection.max_fraction * active.len() as f32).max(1.0));
+    let k = f64::from(rejection.sigma_multiplier);
 
     let mut numerator = vec![0.0; BLOCK * BLOCK];
     let mut areas = vec![0.0; BLOCK * BLOCK];
     let mut samples = vec![vec![Sample::MISSING; active.len()]; BLOCK * BLOCK];
     let mut regions = vec![0.0; BLOCK * BLOCK];
-    let mut deviations = Vec::with_capacity(active.len());
+    let mut bad = vec![false; active.len()];
+    let mut normalized_deviations = vec![f64::INFINITY; active.len()];
+    let mut signed_normalized = Vec::with_capacity(active.len());
+    let mut scratch = Vec::with_capacity(active.len());
     for y in (0..height).step_by(BLOCK) {
         let tile_height = BLOCK.min(height - y);
         for x in (0..width).step_by(BLOCK) {
@@ -327,7 +373,13 @@ fn stack_band(
                 vec![0.0; size]
             };
             let noise = if reject {
-                winsor_scale(samples, &anchors, tile.width, rejection.sigma_multiplier)
+                winsor_scale(
+                    samples,
+                    &anchors,
+                    tile.width,
+                    rejection.sigma_multiplier,
+                    frame_sigmas,
+                )
             } else {
                 0.0
             };
@@ -335,26 +387,82 @@ fn stack_band(
                 let output = output_index(pixel);
                 let region = regions[pixel];
                 let anchor = anchors[pixel];
-                let threshold = rejection.sigma_multiplier * noise
-                    + detail * region * (anchor - rejection.sky).max(0.0);
-                deviations.clear();
+                let signal = (anchor - rejection.sky).max(0.0);
+                bad.fill(false);
+                normalized_deviations.fill(f64::INFINITY);
                 if reject {
-                    deviations.extend(row.iter().map(|sample| {
-                        if sample.area > 0.0 {
-                            (sample.value - anchor).abs()
-                        } else {
-                            f32::INFINITY
+                    signed_normalized.clear();
+                    scratch.clear();
+                    for (column, sample) in row.iter().enumerate() {
+                        if sample.area > 0.0 && sample.value.is_finite() {
+                            let sigma = frame_sigmas[column].max(1.0e-12);
+                            let normalized = (f64::from(sample.value) - f64::from(anchor)) / sigma;
+                            signed_normalized.push(normalized);
+                            normalized_deviations[column] = normalized.abs();
+                            scratch.push(normalized.abs());
                         }
-                    }));
+                    }
+                    if signed_normalized.len() >= 3 {
+                        if region < 0.1 {
+                            scratch.clear();
+                            scratch.extend(signed_normalized.iter().copied());
+                            let baseline = linear_quantile_f64(&mut scratch, 0.25).unwrap_or(0.0);
+                            scratch.clear();
+                            scratch.extend(
+                                signed_normalized
+                                    .iter()
+                                    .map(|value| (*value - baseline).abs()),
+                            );
+                            let spread = median_f64_slice(&mut scratch).unwrap_or(0.0) * 1.4826;
+                            let threshold = baseline + k * spread.max(1.0e-12);
+                            let mut count = 0;
+                            for (column, sample) in row.iter().enumerate() {
+                                if sample.area > 0.0 && sample.value.is_finite() {
+                                    let sigma = frame_sigmas[column].max(1.0e-12);
+                                    let normalized =
+                                        (f64::from(sample.value) - f64::from(anchor)) / sigma;
+                                    if normalized > threshold {
+                                        bad[column] = true;
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            if count as f64 > 0.8 * frame_total {
+                                bad.fill(false);
+                            }
+                        } else {
+                            for (column, sample) in row.iter().enumerate() {
+                                if sample.area > 0.0 && sample.value.is_finite() {
+                                    let sigma = frame_sigmas[column].max(1.0e-12);
+                                    let threshold = k * f64::from(noise)
+                                        + f64::from(detail)
+                                            * f64::from(region.max(0.0))
+                                            * f64::from(signal)
+                                            / sigma;
+                                    if normalized_deviations[column] > threshold {
+                                        bad[column] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                let rejected = deviations
+                let rejected = bad.iter().filter(|&&bad| bad).count();
+                let upper = row
                     .iter()
-                    .filter(|value| value.is_finite() && **value > threshold)
+                    .enumerate()
+                    .filter(|(column, sample)| {
+                        bad[*column] && sample.area > 0.0 && sample.value > anchor
+                    })
                     .count();
-                let apply = rejected > 0 && rejected as f32 <= gate;
+                let lower = rejected - upper;
+                let gate_ok = rejected as f64 - expected <= gate;
+                let single_sided = lower as f64 <= 0.05 * frame_total
+                    && upper as f64 - expected <= 0.7 * frame_total;
+                let apply = reject && rejected > 0 && (gate_ok || single_sided);
                 // A pixel covered by real samples keeps the closest one if all are outliers.
                 let closest = if apply {
-                    deviations
+                    normalized_deviations
                         .iter()
                         .enumerate()
                         .min_by(|(_, a), (_, b)| a.total_cmp(b))
@@ -366,9 +474,7 @@ fn stack_band(
                 let mut weight_sum = 0.0;
                 let mut weight_square_sum = 0.0;
                 for (column, sample) in row.iter().enumerate() {
-                    if sample.area == 0.0
-                        || (apply && Some(column) != closest && deviations[column] > threshold)
-                    {
+                    if sample.area == 0.0 || (apply && Some(column) != closest && bad[column]) {
                         continue;
                     }
                     let weight =
@@ -432,20 +538,31 @@ fn compute_anchors(samples: &[Vec<Sample>], frame_count: usize) -> Vec<f32> {
         .collect()
 }
 
-fn winsor_scale(samples: &[Vec<Sample>], anchors: &[f32], width: usize, sigma: f32) -> f32 {
+fn winsor_scale(
+    samples: &[Vec<Sample>],
+    anchors: &[f32],
+    width: usize,
+    sigma: f32,
+    frame_sigmas: &[f64],
+) -> f32 {
     let mut stds = Vec::new();
     let sampled = samples
         .iter()
         .enumerate()
         .filter(|(pixel, _)| (pixel / width) % 3 == 0 && (pixel % width) % 3 == 0);
-    for (_, row) in sampled.clone() {
+    for (pixel, row) in sampled.clone() {
         let (mut count, mut mean, mut m2) = (0, 0.0_f64, 0.0);
-        for sample in row.iter().filter(|sample| sample.area > 0.0) {
+        for (column, sample) in row
+            .iter()
+            .enumerate()
+            .filter(|(_, sample)| sample.area > 0.0)
+        {
             count += 1;
-            let value = f64::from(sample.value);
-            let delta = value - mean;
+            let normalized = (f64::from(sample.value) - f64::from(anchors[pixel]))
+                / frame_sigmas[column].max(1.0e-12);
+            let delta = normalized - mean;
             mean += delta / f64::from(count);
-            m2 += delta * (value - mean);
+            m2 += delta * (normalized - mean);
         }
         if m2 > 0.0 {
             stds.push((m2 / f64::from(count)).sqrt() as f32);
@@ -454,8 +571,14 @@ fn winsor_scale(samples: &[Vec<Sample>], anchors: &[f32], width: usize, sigma: f
     let limit = select_median(&mut stds).map_or(f32::INFINITY, |value| value * sigma.max(2.0));
     let (mut total, mut count) = (0.0_f64, 0);
     for (pixel, row) in sampled {
-        for sample in row.iter().filter(|sample| sample.area > 0.0) {
-            total += f64::from((sample.value - anchors[pixel]).abs().min(limit));
+        for (column, sample) in row
+            .iter()
+            .enumerate()
+            .filter(|(_, sample)| sample.area > 0.0)
+        {
+            let deviation = (f64::from(sample.value) - f64::from(anchors[pixel])).abs()
+                / frame_sigmas[column].max(1.0e-12);
+            total += deviation.min(f64::from(limit));
             count += 1;
         }
     }
@@ -473,6 +596,9 @@ fn winsor_scale(samples: &[Vec<Sample>], anchors: &[f32], width: usize, sigma: f
 /// those stars. The band pool uses P99.9 because sub-pixel PSF sampling gives
 /// real star cores a heavier tail than P99 captures, while genuine single-frame
 /// defects remain far above this allowance.
+///
+/// The returned ratio is measured in raw signal units. `stack_band` divides
+/// the allowance by the frame noise sigma when it compares normalized residuals.
 fn band_detail_allowance(
     frames: &[Frame],
     width: usize,
@@ -793,7 +919,9 @@ mod tests {
                 sigma_multiplier: 3.5,
                 max_fraction: 1.0 / 3.0,
                 sky: 1.0,
+                ..RejectionConfig::default()
             },
+            None,
             1,
             &[],
             |_, _| {},
@@ -839,6 +967,7 @@ mod tests {
             },
             plan,
             RejectionConfig::default(),
+            None,
             0,
             &[],
             |done, total| progress.push((done, total)),
@@ -850,6 +979,197 @@ mod tests {
         assert_eq!(combined.frame_count[hot_index], 5);
         assert_eq!(combined.neff[hot_index], 5.0);
         assert_eq!(combined.frame_count[hot_index - 1], 6);
+        Ok(())
+    }
+
+    #[test]
+    fn noise_normalization_avoids_rejecting_a_clean_residual() -> BackendResult<()> {
+        const FRAMES: usize = 7;
+        let width = 64;
+        let height = 64;
+        let values = [20.0_f32, 9.0, 10.0, 11.0, 9.0, 10.0, 11.0];
+        let noise = [10.0_f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let frames: Vec<_> = values
+            .iter()
+            .map(|&value| Frame::filled(width, height, value))
+            .collect::<BackendResult<_>>()?;
+        let transforms = [Some(SimilarityTransform::identity()); FRAMES];
+        let shape = ImageShape::new(width, height)?;
+        let plan = super::super::plan_similarity_canvas(shape, &transforms, 1.0, 0.0)?;
+        let regions = vec![1.0_f32; width * height];
+        let metrics = [FrameMetrics {
+            fwhm: 1.0,
+            noise: 1.0,
+            flux: None,
+        }; FRAMES];
+        let weights = derive_pws_weights(&metrics, PwsConfig::default())?;
+        let drizzle = DrizzleConfig {
+            scale: 1.0,
+            pixfrac: 1.0,
+            margin: 0.0,
+        };
+        let request = SimilarityDrizzleRequest {
+            frames: &frames,
+            transforms: &transforms,
+            region_scores: &regions,
+            weights: &weights,
+            config: drizzle,
+        };
+        let normalized = stack_winsorized(
+            request,
+            plan,
+            RejectionConfig {
+                sigma_multiplier: 3.5,
+                max_fraction: 1.0 / 3.0,
+                sky: 10.0,
+                noise_normalized: true,
+                large_scale: false,
+                large_scale_frame_gate: false,
+            },
+            Some(&noise),
+            1,
+            &[],
+            |_, _| {},
+        )?;
+        let unnormalized = stack_winsorized(
+            request,
+            plan,
+            RejectionConfig {
+                sigma_multiplier: 3.5,
+                max_fraction: 1.0 / 3.0,
+                sky: 10.0,
+                noise_normalized: false,
+                large_scale: false,
+                large_scale_frame_gate: false,
+            },
+            Some(&noise),
+            1,
+            &[],
+            |_, _| {},
+        )?;
+        assert_eq!(normalized.frame_count[0], FRAMES as u32);
+        assert_eq!(unnormalized.frame_count[0], FRAMES as u32 - 1);
+        Ok(())
+    }
+
+    #[test]
+    fn sky_region_allows_one_sided_trails_past_the_normal_gate() -> BackendResult<()> {
+        const FRAMES: usize = 10;
+        let width = 64;
+        let height = 64;
+        let frames: Vec<_> = (0..FRAMES)
+            .map(|index| Frame::filled(width, height, if index < 4 { 20.0 } else { 10.0 }))
+            .collect::<BackendResult<_>>()?;
+        let transforms = [Some(SimilarityTransform::identity()); FRAMES];
+        let shape = ImageShape::new(width, height)?;
+        let plan = super::super::plan_similarity_canvas(shape, &transforms, 1.0, 0.0)?;
+        let regions = vec![0.05_f32; width * height];
+        let metrics = [FrameMetrics {
+            fwhm: 1.0,
+            noise: 1.0,
+            flux: None,
+        }; FRAMES];
+        let weights = derive_pws_weights(&metrics, PwsConfig::default())?;
+        let drizzle = DrizzleConfig {
+            scale: 1.0,
+            pixfrac: 1.0,
+            margin: 0.0,
+        };
+        let combined = stack_winsorized(
+            SimilarityDrizzleRequest {
+                frames: &frames,
+                transforms: &transforms,
+                region_scores: &regions,
+                weights: &weights,
+                config: drizzle,
+            },
+            plan,
+            RejectionConfig {
+                sigma_multiplier: 3.5,
+                max_fraction: 1.0 / 3.0,
+                sky: 10.0,
+                noise_normalized: false,
+                large_scale: false,
+                large_scale_frame_gate: false,
+            },
+            None,
+            1,
+            &[],
+            |_, _| {},
+        )?;
+        assert_eq!(combined.frame_count[0], 6);
+        assert!((combined.image.pixels()[0] - 10.0).abs() < 1.0e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn detail_allowance_is_not_double_normalized() -> BackendResult<()> {
+        const FRAMES: usize = 7;
+        let width = FRAMES * BLOCK;
+        let height = BLOCK;
+        let mut frames = Vec::with_capacity(FRAMES);
+        for frame_index in 0..FRAMES {
+            let mut pixels = vec![2.0_f32; width * height];
+            for index in (frame_index..pixels.len()).step_by(FRAMES) {
+                pixels[index] = if (index / FRAMES) % 2 == 0 { 2.5 } else { 2.4 };
+            }
+            frames.push(Frame::new(width, height, pixels)?);
+        }
+        let transforms = [Some(SimilarityTransform::identity()); FRAMES];
+        let shape = ImageShape::new(width, height)?;
+        let plan = super::super::plan_similarity_canvas(shape, &transforms, 1.0, 0.0)?;
+        let regions = vec![1.0_f32; width * height];
+        let metrics = [FrameMetrics {
+            fwhm: 1.0,
+            noise: 1.0,
+            flux: None,
+        }; FRAMES];
+        let weights = derive_pws_weights(&metrics, PwsConfig::default())?;
+        let drizzle = DrizzleConfig {
+            scale: 1.0,
+            pixfrac: 1.0,
+            margin: 0.0,
+        };
+        let request = SimilarityDrizzleRequest {
+            frames: &frames,
+            transforms: &transforms,
+            region_scores: &regions,
+            weights: &weights,
+            config: drizzle,
+        };
+        let rejection = RejectionConfig {
+            sigma_multiplier: 3.5,
+            max_fraction: 1.0 / 3.0,
+            sky: 1.0,
+            noise_normalized: true,
+            large_scale: false,
+            large_scale_frame_gate: false,
+        };
+        let unit_noise = [1.0_f32; FRAMES];
+        let large_noise = [10.0_f32; FRAMES];
+        let unit = stack_winsorized(
+            request,
+            plan,
+            rejection,
+            Some(&unit_noise),
+            1,
+            &[],
+            |_, _| {},
+        )?;
+        let scaled = stack_winsorized(
+            request,
+            plan,
+            rejection,
+            Some(&large_noise),
+            1,
+            &[],
+            |_, _| {},
+        )?;
+        assert_eq!(unit.frame_count[0], FRAMES as u32);
+        assert_eq!(scaled.frame_count[0], FRAMES as u32);
+        assert_eq!(unit.frame_count[7], FRAMES as u32);
+        assert_eq!(scaled.frame_count[7], FRAMES as u32);
+        assert!((unit.image.pixels()[0] - scaled.image.pixels()[0]).abs() < 1.0e-5);
         Ok(())
     }
 }
