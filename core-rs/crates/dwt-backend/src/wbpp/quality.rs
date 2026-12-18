@@ -6,6 +6,12 @@ use crate::register::{Star, match_stars};
 const MIN_MATCHED_STARS: usize = 20;
 const MAX_TREND_FRACTION: f32 = 0.70;
 const MAX_SIDE_FRACTION: f32 = 0.85;
+const MIN_TRAIL_STARS: usize = 5;
+const TRAIL_MOMENT_RADIUS: isize = 12;
+const TRAIL_WINDOW_RADIUS: isize = 16;
+const TRAIL_PEAK_FRACTION: f64 = 0.15;
+const TRAIL_BASELINE_MULTIPLIER: f32 = 1.4;
+const TRAIL_MINIMUM_ELONGATION: f32 = 1.5;
 
 pub(super) struct Throughput {
     pub index: usize,
@@ -96,6 +102,157 @@ pub(super) fn throughput_outliers(mut frames: Vec<Throughput>) -> Vec<(usize, f3
         .collect()
 }
 
+/// Median stellar major/minor axis ratio for positions matched from the
+/// reference catalog. Thresholded second moments separate directional
+/// trailing from isotropic seeing blur.
+pub(super) fn trail_elongation(
+    frame: &Frame,
+    positions: impl IntoIterator<Item = (usize, usize)>,
+) -> Option<f32> {
+    let width = frame.width();
+    let height = frame.height();
+    let half = TRAIL_WINDOW_RADIUS;
+    let moment_radius_squared = TRAIL_MOMENT_RADIUS * TRAIL_MOMENT_RADIUS;
+    let sky_inner_squared = (TRAIL_MOMENT_RADIUS + 2).pow(2);
+    let sky_outer_squared = half * half;
+    let mut ratios = Vec::new();
+    let mut sky_samples = Vec::with_capacity(256);
+
+    for (x, y) in positions {
+        if x < half as usize
+            || y < half as usize
+            || x + half as usize >= width
+            || y + half as usize >= height
+        {
+            continue;
+        }
+        let center_x = x as isize;
+        let center_y = y as isize;
+        sky_samples.clear();
+        for dy in -half..=half {
+            for dx in -half..=half {
+                let distance_squared = dx * dx + dy * dy;
+                if !(sky_inner_squared..=sky_outer_squared).contains(&distance_squared) {
+                    continue;
+                }
+                let offset = (center_y + dy) as usize * width + (center_x + dx) as usize;
+                let value = frame.value_at(offset);
+                if value.is_finite() {
+                    sky_samples.push(value);
+                }
+            }
+        }
+        let Some(sky) = select_median(&mut sky_samples) else {
+            continue;
+        };
+        let sky = f64::from(sky);
+
+        let mut peak = 0.0_f64;
+        for dy in -TRAIL_MOMENT_RADIUS..=TRAIL_MOMENT_RADIUS {
+            for dx in -TRAIL_MOMENT_RADIUS..=TRAIL_MOMENT_RADIUS {
+                if dx * dx + dy * dy > moment_radius_squared {
+                    continue;
+                }
+                let offset = (center_y + dy) as usize * width + (center_x + dx) as usize;
+                let value = f64::from(frame.value_at(offset));
+                if value.is_finite() {
+                    peak = peak.max(value - sky);
+                }
+            }
+        }
+        if !peak.is_finite() || peak <= 0.0 {
+            continue;
+        }
+
+        let threshold = peak * TRAIL_PEAK_FRACTION;
+        let mut total = 0.0_f64;
+        let mut sum_x = 0.0_f64;
+        let mut sum_y = 0.0_f64;
+        for dy in -TRAIL_MOMENT_RADIUS..=TRAIL_MOMENT_RADIUS {
+            for dx in -TRAIL_MOMENT_RADIUS..=TRAIL_MOMENT_RADIUS {
+                if dx * dx + dy * dy > moment_radius_squared {
+                    continue;
+                }
+                let offset = (center_y + dy) as usize * width + (center_x + dx) as usize;
+                let value = f64::from(frame.value_at(offset));
+                if !value.is_finite() {
+                    continue;
+                }
+                let weight = (value - sky - threshold).max(0.0);
+                if weight > 0.0 {
+                    total += weight;
+                    sum_x += weight * dx as f64;
+                    sum_y += weight * dy as f64;
+                }
+            }
+        }
+        if total <= 0.0 {
+            continue;
+        }
+        let centroid_x = sum_x / total;
+        let centroid_y = sum_y / total;
+        let (mut xx, mut yy, mut xy) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for dy in -TRAIL_MOMENT_RADIUS..=TRAIL_MOMENT_RADIUS {
+            for dx in -TRAIL_MOMENT_RADIUS..=TRAIL_MOMENT_RADIUS {
+                if dx * dx + dy * dy > moment_radius_squared {
+                    continue;
+                }
+                let offset = (center_y + dy) as usize * width + (center_x + dx) as usize;
+                let value = f64::from(frame.value_at(offset));
+                if !value.is_finite() {
+                    continue;
+                }
+                let weight = (value - sky - threshold).max(0.0);
+                if weight > 0.0 {
+                    let x = dx as f64 - centroid_x;
+                    let y = dy as f64 - centroid_y;
+                    xx += weight * x * x;
+                    yy += weight * y * y;
+                    xy += weight * x * y;
+                }
+            }
+        }
+        let trace = xx + yy;
+        let discriminant = ((xx - yy) * (xx - yy) + 4.0 * xy * xy).sqrt();
+        let major = (trace + discriminant) * 0.5;
+        let minor = ((trace - discriminant) * 0.5).max(1.0e-12);
+        if major.is_finite() && major > 0.0 {
+            ratios.push((major / minor).sqrt() as f32);
+        }
+    }
+    if ratios.len() < MIN_TRAIL_STARS {
+        return None;
+    }
+    select_median(&mut ratios)
+}
+
+/// Flag frames whose elongation is clearly above the round-star population.
+/// The lower half of measured frames estimates the normal PSF shape so a pair
+/// of trailed exposures does not raise the threshold enough to hide itself.
+pub(super) fn trail_outliers(elongations: &[Option<f32>]) -> Vec<(usize, f32, f32)> {
+    let mut finite: Vec<f32> = elongations
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|value| value.is_finite() && *value >= 1.0)
+        .collect();
+    if finite.is_empty() {
+        return Vec::new();
+    }
+    finite.sort_unstable_by(f32::total_cmp);
+    let lower_count = finite.len().div_ceil(2);
+    let baseline = select_median(&mut finite[..lower_count]).unwrap_or(1.0);
+    let limit = (baseline * TRAIL_BASELINE_MULTIPLIER).max(TRAIL_MINIMUM_ELONGATION);
+    elongations
+        .iter()
+        .enumerate()
+        .filter_map(|(index, elongation)| {
+            let elongation = (*elongation)?;
+            (elongation.is_finite() && elongation > limit).then_some((index, elongation, limit))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +281,74 @@ mod tests {
         assert!(throughput_outliers(series([0.66, 0.60, 0.33, 0.31, 0.30], cadence)).is_empty());
         let across_gap = [0, 600_000, 1_200_000, 86_400_000, 87_000_000];
         assert!(throughput_outliers(series(dip, across_gap)).is_empty());
+    }
+
+    #[test]
+    fn trail_outliers_tolerates_normal_shape_variation_and_rejects_trails() {
+        let normal = [Some(1.04), Some(1.10), Some(1.15), Some(1.18), Some(1.24)];
+        assert!(trail_outliers(&normal).is_empty());
+
+        let with_trails = [
+            Some(1.04),
+            Some(1.10),
+            Some(2.30),
+            Some(1.15),
+            Some(2.80),
+            Some(1.18),
+            Some(1.24),
+        ];
+        let rejected = trail_outliers(&with_trails);
+        assert_eq!(
+            rejected
+                .iter()
+                .map(|&(index, _, _)| index)
+                .collect::<Vec<_>>(),
+            vec![2, 4]
+        );
+        assert!(
+            rejected
+                .iter()
+                .all(|&(_, elongation, limit)| elongation > 2.0 && limit < 1.8)
+        );
+    }
+
+    #[test]
+    fn trail_outliers_handle_high_baseline_and_missing_measurements() {
+        let elongated_optics = [
+            Some(1.35),
+            Some(1.40),
+            Some(2.20),
+            Some(1.38),
+            Some(1.42),
+            None,
+        ];
+        let rejected = trail_outliers(&elongated_optics);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].0, 2);
+        assert!(trail_outliers(&[None, None]).is_empty());
+    }
+
+    #[test]
+    fn trail_elongation_distinguishes_round_and_trailed_stars() {
+        fn gaussian_frame(sigma_x: f32, sigma_y: f32) -> Frame {
+            let size = 64;
+            let mut pixels = vec![10.0_f32; size * size];
+            for y in 0..size {
+                for x in 0..size {
+                    let dx = x as f32 - 32.0;
+                    let dy = y as f32 - 32.0;
+                    let exponent =
+                        -dx * dx / (2.0 * sigma_x * sigma_x) - dy * dy / (2.0 * sigma_y * sigma_y);
+                    pixels[y * size + x] += 100.0 * exponent.exp();
+                }
+            }
+            Frame::new(size, size, pixels).unwrap()
+        }
+
+        let positions = [(32, 32); MIN_TRAIL_STARS];
+        let round = trail_elongation(&gaussian_frame(2.0, 2.0), positions).unwrap();
+        assert!((0.95..=1.05).contains(&round), "round ratio: {round}");
+        let trailed = trail_elongation(&gaussian_frame(4.5, 1.5), positions).unwrap();
+        assert!(trailed > 2.0, "trailed ratio: {trailed}");
     }
 }

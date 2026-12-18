@@ -774,6 +774,39 @@ pub fn run_calibrated_pws_with_progress(
         }
         progress("Checking frame throughput", 1, 1);
     }
+    if request.options.auto_reject_frames {
+        progress("Checking frame trailing", 0, 1);
+        let elongations: Vec<_> = usable
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                let transform = transforms[index]?;
+                let pairs = match_stars(
+                    &trail_stars,
+                    &catalogs[index],
+                    transform,
+                    registration.match_radius,
+                );
+                let positions = pairs.into_iter().map(|(star_index, _)| {
+                    let star = &catalogs[index][star_index];
+                    (star.x as usize, star.y as usize)
+                });
+                quality::trail_elongation(&frames[index], positions)
+            })
+            .collect();
+        let outliers = quality::trail_outliers(&elongations);
+        quality_rejected_frames += outliers.len();
+        for (index, elongation, limit) in outliers {
+            transforms[index] = None;
+            warnings.push(format!(
+                "Skipping {}: trailed stars had axis ratio {:.2}, above limit {:.2}",
+                usable[index].source.display(),
+                elongation,
+                limit
+            ));
+        }
+        progress("Checking frame trailing", 1, 1);
+    }
     let mut image_reference_index = reference_index;
     if transforms.iter().any(Option::is_none) {
         image_reference_index = if transforms[reference_index].is_some() {

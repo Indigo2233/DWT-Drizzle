@@ -88,8 +88,8 @@
             page.sizer.add( updateSwitches );
 
             autoReject = new CheckBox( page );
-            autoReject.text = "Reject isolated low-throughput frames";
-            autoReject.toolTip = "Compare matched stars with neighboring exposures. Requires observation timestamps.";
+            autoReject.text = "Reject outlier and trailed frames";
+            autoReject.toolTip = "Reject isolated low-throughput frames using neighboring exposures, and reject frames whose matched stars are clearly more elongated than the group.";
             autoReject.checked = config.autoRejectFrames;
             fieldCorrection = new CheckBox( page );
             fieldCorrection.text = "Refine field geometry";

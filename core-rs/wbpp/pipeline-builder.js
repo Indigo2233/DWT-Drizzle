@@ -369,7 +369,7 @@ function executeDwtGroup(
    let integrated = resultJson.integrated_frames ?? resultJson.registered_frames;
    let frameSummary = "DWT-Drizzle integrated " + integrated + "/" + resultJson.frame_count
       + " frames for " + groupName + " (registered " + resultJson.registered_frames
-      + ", rejected by throughput " + ( resultJson.quality_rejected_frames ?? 0 )
+      + ", rejected by frame quality " + ( resultJson.quality_rejected_frames ?? 0 )
       + ", sharp reference " + resultJson.sharp_reference_frames + ")";
    env.params.processLogger.addMessage( frameSummary );
    if ( resultJson.field_corrected_frames > 0 )

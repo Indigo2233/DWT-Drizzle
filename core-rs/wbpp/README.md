@@ -135,7 +135,7 @@ WBPP provides the input files, output directory, filter groups, and debayering.
 | `registrationStars` | `240` | Maximum catalog stars per frame, from 8 to 4096. |
 | `frameLimit` | `0` | Use the first N active frames in each WBPP group. Zero uses all. |
 | `fwhmMax` | `0` | FWHM limit in input pixels. Positive values reject frames above the limit or without a valid measurement. |
-| `autoRejectFrames` | `true` | Reject isolated low-throughput frames after registration and before reference construction. |
+| `autoRejectFrames` | `true` | Reject isolated low-throughput or trailed frames after registration and before reference construction. |
 | `fieldCorrection` | `true` | Refine registration with a bounded quadratic correction when held-out stars confirm lower residuals. |
 | `excludeFrames` | `[]` | Legacy JSON setting for paths to omit before raster export. |
 | `referenceFrames` | `0` | Number of sharp registered frames used for the median reference. Zero uses up to eight. |
@@ -178,12 +178,17 @@ quality measurements and observation timestamps. For automatic frame rejection,
 Rust compares local-sky-subtracted apertures of at least 20 matching stars.
 It rejects a frame when the median relative flux is at most 70% of the local
 trend and at most 85% of each side's baseline. Two measured exposures on either
-side must be nearby in time. The process log identifies each rejected frame and
-reports separate registration and integration counts. Pixel rejection still
-handles local outliers within retained frames. XDRZ 1.0 matrices map reference to source.
-All `.f32le` and `.u32le` files are removed after the XISF products have been
-written. The group directory retains `wbpp-request.json` and `dwt-result.json`
-for diagnostics.
+side must be nearby in time. Rust also measures thresholded second moments of
+at least 5 matching stars and rejects a frame when its median major/minor axis
+ratio exceeds 1.4 times the lower-half group baseline, with a minimum limit of
+1.50. The process log identifies each rejected frame and reports separate
+registration and integration counts. On the Drizzle grid, pixel rejection uses
+a per-64-row-band P99.9 detail allowance estimated from matched star-core
+pixels, while retaining hot-pixel rejection under the configured sigma
+multiplier and maximum rejected fraction. XDRZ 1.0 matrices map reference to
+source. All `.f32le` and `.u32le` files are removed after the XISF products have
+been written. The group directory retains `wbpp-request.json` and
+`dwt-result.json` for diagnostics.
 
 ```text
 source = M * reference
@@ -213,7 +218,8 @@ The WBPP pipeline-builder currently:
    When neighbor-frame recovery succeeds, the backend can refine those
    transforms with weighted least squares. It builds the R field from the
    median of the sharpest registered frames, then applies PWS with
-   Winsorized rejection on the Drizzle grid.
+   Winsorized rejection on the Drizzle grid using band-level P99.9 detail
+   allowances.
 4. Loads the Rust output raster and saves the full master to
    `<WBPP output>/master/master_dwt_<group>~<group-id-hash>.xisf`.
 5. Builds a valid coverage mask for every channel, intersects all masks that
