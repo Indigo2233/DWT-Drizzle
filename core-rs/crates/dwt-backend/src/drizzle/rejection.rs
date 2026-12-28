@@ -5,7 +5,7 @@ use std::{
     thread,
 };
 
-use super::{DrizzleResult, DropProjector, OutputTile, SimilarityCanvasPlan, MIN_FRAME_COVERAGE};
+use super::{DrizzleResult, DropProjector, MIN_FRAME_COVERAGE, OutputTile, SimilarityCanvasPlan};
 use crate::backend::SimilarityDrizzleRequest;
 use crate::config::RejectionConfig;
 use crate::error::{BackendError, BackendResult};
@@ -793,7 +793,7 @@ mod tests {
     use super::*;
     use crate::config::{DrizzleConfig, PwsConfig};
     use crate::geometry::SimilarityTransform;
-    use crate::pws::{derive_pws_weights, FrameMetrics};
+    use crate::pws::{FrameMetrics, derive_pws_weights};
 
     #[test]
     fn top_quantile_matches_linear_percentile_when_capped() {

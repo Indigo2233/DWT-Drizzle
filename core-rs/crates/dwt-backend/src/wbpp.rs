@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::DrizzleConfig;
 use crate::frame::Frame;
 use crate::geometry::SimilarityTransform;
-use crate::pws::{estimate_noise, select_median, FrameMetrics};
+use crate::pws::{FrameMetrics, estimate_noise, select_median};
 use crate::register::{
-    detect_stars, estimate_fwhm, fit_field_correction, guide_centroid, match_stars,
-    register_sequence, RegistrationConfig, Star,
+    RegistrationConfig, Star, detect_stars, estimate_fwhm, fit_field_correction, guide_centroid,
+    match_stars, register_sequence,
 };
 use crate::rfield::RFieldMode;
 
@@ -1505,9 +1505,11 @@ mod tests {
         catalog[0].peak = 0.1;
         let selected = trail_reference_stars(&catalog);
         assert!(selected.len() >= 20);
-        assert!(selected
-            .iter()
-            .all(|star| (star.x - catalog[0].x).hypot(star.y - catalog[0].y) >= 25.0));
+        assert!(
+            selected
+                .iter()
+                .all(|star| (star.x - catalog[0].x).hypot(star.y - catalog[0].y) >= 25.0)
+        );
         assert_eq!(
             catalog.iter().map(|star| star.peak).fold(0.0, f64::max),
             1.0
@@ -1641,10 +1643,12 @@ mod tests {
         assert_eq!(result.frame_count, 2);
         assert_eq!(result.registered_frames, 1);
         assert_eq!(result.xdrz_transforms, 0);
-        assert!(result
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("Ignoring XDRZ seed")));
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Ignoring XDRZ seed"))
+        );
         assert!(output.iter().any(|value| (*value - 1.5).abs() < 1.0e-5));
         fs::remove_dir_all(root).expect("remove test directory");
     }
@@ -1735,20 +1739,24 @@ mod tests {
             },
         };
         request.options.drizzle_pixfrac = 0.0;
-        assert!(validate_request(&request)
-            .expect_err("zero pixfrac must be rejected")
-            .to_string()
-            .contains("pixfrac"));
+        assert!(
+            validate_request(&request)
+                .expect_err("zero pixfrac must be rejected")
+                .to_string()
+                .contains("pixfrac")
+        );
         request.options.drizzle_pixfrac = 1.0;
         let result = run_calibrated_pws(&request).expect("run calibrated PWS");
         assert_eq!(result.frame_count, 2);
         assert_eq!(result.registered_frames, 2);
         assert_eq!(result.xdrz_transforms, 0);
         assert_eq!(result.sharp_reference_frames, 2);
-        assert!(result
-            .warnings
-            .iter()
-            .all(|warning| warning.starts_with("Low-memory mode")));
+        assert!(
+            result
+                .warnings
+                .iter()
+                .all(|warning| warning.starts_with("Low-memory mode"))
+        );
         let output = read_f32_le(
             &result.output_raster,
             result.raster_shape[0] * result.raster_shape[1],
@@ -1768,10 +1776,11 @@ mod tests {
         assert_eq!(with_failed.frame_count, 3);
         assert_eq!(with_failed.registered_frames, 2);
         assert_eq!(with_failed.integrated_frames, 2);
-        assert!(with_failed
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("no-stars.xisf: registration could not be verified")));
+        assert!(
+            with_failed.warnings.iter().any(
+                |warning| warning.contains("no-stars.xisf: registration could not be verified")
+            )
+        );
         for (actual, expected) in [
             (&with_failed.output_raster, &result.output_raster),
             (&with_failed.output_neff, &result.output_neff),
@@ -1910,10 +1919,12 @@ mod tests {
         assert_eq!(dropped.satellite_trail_frames, 1);
         assert_eq!(dropped.registered_frames, 2);
         assert_eq!(dropped.integrated_frames, 2);
-        assert!(dropped
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("sat.xisf: satellite trail detected")));
+        assert!(
+            dropped
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("sat.xisf: satellite trail detected"))
+        );
 
         request.options.reject_satellite_trails = false;
         request.output_directory = root.join("out-keep");

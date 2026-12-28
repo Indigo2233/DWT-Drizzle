@@ -1,7 +1,7 @@
 use crate::frame::Frame;
 use crate::geometry::SimilarityTransform;
 use crate::pws::select_median;
-use crate::register::{match_stars, Star};
+use crate::register::{Star, match_stars};
 
 const MIN_MATCHED_STARS: usize = 20;
 const MAX_TREND_FRACTION: f32 = 0.70;
@@ -561,9 +561,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![2, 4]
         );
-        assert!(rejected
-            .iter()
-            .all(|&(_, elongation, limit)| elongation > 2.0 && limit < 1.8));
+        assert!(
+            rejected
+                .iter()
+                .all(|&(_, elongation, limit)| elongation > 2.0 && limit < 1.8)
+        );
     }
 
     #[test]

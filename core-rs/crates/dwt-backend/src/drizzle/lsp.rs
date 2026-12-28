@@ -981,11 +981,7 @@ fn peak_of(row: &[f64], d: &[f64], wsearch: f64) -> Peak {
         .iter()
         .map(|&index| {
             let value = row[index] - base;
-            if value.is_finite() {
-                value
-            } else {
-                0.0
-            }
+            if value.is_finite() { value } else { 0.0 }
         })
         .collect();
     if y.is_empty() {
@@ -1813,8 +1809,8 @@ fn frame_gate(
     let radians = structure.theta.to_radians();
     let c = radians.cos();
     let s = radians.sin();
-    let r0 = chord.0 .0 * c + chord.0 .1 * s;
-    let r1 = chord.1 .0 * c + chord.1 .1 * s;
+    let r0 = chord.0.0 * c + chord.0.1 * s;
+    let r1 = chord.1.0 * c + chord.1.1 * s;
     let span = width as f64 + height as f64;
     let rmin = r0.min(r1) - 0.05 * span;
     let rmax = r0.max(r1) + 0.05 * span;

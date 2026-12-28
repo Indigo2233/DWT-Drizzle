@@ -1,5 +1,5 @@
 use super::{
-    fit_similarity, match_stars, median, refine_stars, register_stars, RegistrationConfig, Star,
+    RegistrationConfig, Star, fit_similarity, match_stars, median, refine_stars, register_stars,
 };
 use crate::geometry::SimilarityTransform;
 use std::cell::OnceCell;
@@ -254,11 +254,7 @@ pub(crate) fn register_sequence(
             .windows(2)
             .map(|window| {
                 let (a, b) = (window[0].0, window[1].0);
-                if b - a > 3 {
-                    None
-                } else {
-                    pair(b, a)
-                }
+                if b - a > 3 { None } else { pair(b, a) }
             })
             .collect();
         for (index, transform) in adjust_chain(&nodes, &edges, &chained, reference_index) {
