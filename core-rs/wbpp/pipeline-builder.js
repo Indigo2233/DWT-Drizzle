@@ -299,6 +299,7 @@ function makeDwtRequest( engine, outputDirectory, width, height, config )
          registration_stars: config.registrationStars,
          fwhm_max: config.fwhmMax,
          auto_reject_frames: config.autoRejectFrames,
+         reject_satellite_trails: config.rejectSatelliteTrails,
          field_correction: config.fieldCorrection,
          stack_workers: config.stackWorkers,
          allow_missing_xdrz: true,
@@ -371,9 +372,11 @@ function executeDwtGroup(
    let outputWidth = resultJson.raster_shape[ 1 ];
    let outputHeight = resultJson.raster_shape[ 0 ];
    let integrated = resultJson.integrated_frames ?? resultJson.registered_frames;
+   let satelliteRejected = resultJson.satellite_trail_frames ?? 0;
    let frameSummary = "DWT-Drizzle integrated " + integrated + "/" + resultJson.frame_count
       + " frames for " + groupName + " (registered " + resultJson.registered_frames
       + ", rejected by frame quality " + ( resultJson.quality_rejected_frames ?? 0 )
+      + ( satelliteRejected > 0 ? ", satellite trails " + satelliteRejected : "" )
       + ", sharp reference " + resultJson.sharp_reference_frames + ")";
    env.params.processLogger.addMessage( frameSummary );
    if ( ( resultJson.large_scale_structures ?? 0 ) > 0 )
@@ -794,6 +797,7 @@ function readDwtConfiguration( engine, strictProject, reportWarnings = true )
       useXdrzSeeds: false,
       excludeFrames: [],
       autoRejectFrames: true,
+      rejectSatelliteTrails: true,
       fieldCorrection: true,
       noiseNormalizedRejection: true,
       largeScaleRejection: true,
@@ -870,6 +874,8 @@ function applyDwtConfiguration( config, parsed )
       config.useXdrzSeeds = parsed.useXdrzSeeds;
    if ( typeof parsed.autoRejectFrames == "boolean" )
       config.autoRejectFrames = parsed.autoRejectFrames;
+   if ( typeof parsed.rejectSatelliteTrails == "boolean" )
+      config.rejectSatelliteTrails = parsed.rejectSatelliteTrails;
    if ( typeof parsed.fieldCorrection == "boolean" )
       config.fieldCorrection = parsed.fieldCorrection;
    if ( typeof parsed.noiseNormalizedRejection == "boolean" )

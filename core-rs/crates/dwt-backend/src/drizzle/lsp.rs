@@ -9,6 +9,7 @@
 use super::DropProjector;
 use crate::frame::Frame;
 use crate::pws::{linear_quantile_f64, median_f64_slice, select_median};
+use std::collections::HashSet;
 
 const LSP_DS: usize = 4;
 const LSP_HP_PX: f64 = 40.0;
@@ -23,6 +24,8 @@ const LSP_SCAN_DRHO: f64 = 48.0;
 const LSP_SCAN_STEP: f64 = 16.0;
 const LSP_COARSE: f64 = 6.0;
 const LSP_NMEAS: usize = 12;
+const LSP_NZ: usize = 10;
+const LSP_SCAN_SEEDS: usize = 160;
 const LSP_SAMPLES: f64 = 1.5e6;
 
 const LSP_ZSUM: f64 = 14.0;
@@ -63,6 +66,7 @@ struct Structure {
 struct FieldPoint {
     x: f32,
     y: f32,
+    value: f32,
     mask: bool,
 }
 
@@ -166,13 +170,6 @@ const CELL_PARAMS: CellParams = CellParams {
 const MEASURE_FULL: MeasureSpec = MeasureSpec {
     k: LSP_K,
     iterations: 4,
-    sstep: 2.0,
-    dstep: 0.5,
-    dmax: 12.0,
-};
-const MEASURE_SECOND: MeasureSpec = MeasureSpec {
-    k: LSP_K,
-    iterations: 2,
     sstep: 2.0,
     dstep: 0.5,
     dmax: 12.0,
@@ -410,6 +407,7 @@ fn build_field(
             points.push(FieldPoint {
                 x: (bx as f64 + 0.5) as f32 * ds as f32,
                 y: (by as f64 + 0.5) as f32 * ds as f32,
+                value: highpass[index],
                 mask: masked,
             });
         }
@@ -678,6 +676,148 @@ fn candidates(field: &Field) -> Vec<Candidate> {
         .collect()
 }
 
+/// Global coarse strip projection scan over high-pass block values.
+/// Produces supplementary seeds with `z = 0.0` so they compete in coarse `|zs|`
+/// ranking without displacing cell-map candidates from the `cell-Z` top-N list.
+fn seed_scan(field: &Field) -> Vec<Candidate> {
+    let finite_indices: Vec<usize> = field
+        .points
+        .iter()
+        .enumerate()
+        .filter_map(|(index, point)| point.value.is_finite().then_some(index))
+        .collect();
+    if finite_indices.len() < 1000 {
+        return Vec::new();
+    }
+    let mut values: Vec<f64> = finite_indices
+        .iter()
+        .map(|&index| f64::from(field.points[index].value))
+        .collect();
+    let Some(med) = median_f64_slice(&mut values) else {
+        return Vec::new();
+    };
+    let mut deviations: Vec<f64> = finite_indices
+        .iter()
+        .map(|&index| (f64::from(field.points[index].value) - med).abs())
+        .collect();
+    let mad = median_f64_slice(&mut deviations).unwrap_or(0.0) * 1.4826;
+    if !mad.is_finite() || mad <= 0.0 {
+        return Vec::new();
+    }
+    let mut raw = Vec::new();
+    let mut theta = 0.0_f64;
+    while theta < 180.0 {
+        let radians = theta.to_radians();
+        let c = radians.cos();
+        let s = radians.sin();
+        let projections: Vec<f64> = finite_indices
+            .iter()
+            .map(|&index| {
+                let point = field.points[index];
+                f64::from(point.x) * c + f64::from(point.y) * s
+            })
+            .collect();
+        let p0 = projections.iter().copied().fold(f64::INFINITY, f64::min);
+        let bins: Vec<usize> = projections
+            .iter()
+            .map(|&p| ((p - p0) / LSP_DBIN).floor().max(0.0) as usize)
+            .collect();
+        let nb = bins.iter().copied().max().unwrap_or(0) + 1;
+        let mut counts = vec![0.0_f64; nb];
+        let mut sums = vec![0.0_f64; nb];
+        for (&bin, &index) in bins.iter().zip(&finite_indices) {
+            counts[bin] += 1.0;
+            sums[bin] += f64::from(field.points[index].value);
+        }
+        let good: Vec<usize> = (0..nb).filter(|&bin| counts[bin] >= 40.0).collect();
+        if good.len() >= 8 {
+            let mut residuals = vec![0.0_f64; nb];
+            let mut good_values = Vec::with_capacity(good.len());
+            for &bin in &good {
+                let residual = sums[bin] / counts[bin] - med;
+                residuals[bin] = residual;
+                good_values.push(residual);
+            }
+            if let Some(gmed) = median_f64_slice(&mut good_values) {
+                let mut gdev: Vec<f64> = good
+                    .iter()
+                    .map(|&bin| (residuals[bin] - gmed).abs())
+                    .collect();
+                let scale = median_f64_slice(&mut gdev).unwrap_or(0.0) * 1.4826;
+                if scale.is_finite() && scale > 0.0 {
+                    let mut scores = vec![0.0_f64; nb];
+                    for &bin in &good {
+                        scores[bin] = residuals[bin] / scale;
+                    }
+                    let mut order: Vec<usize> = (0..nb).collect();
+                    order.sort_by(|&a, &b| scores[b].abs().total_cmp(&scores[a].abs()));
+                    for &bin in order.iter().take(12) {
+                        if scores[bin].abs() < 4.0 {
+                            continue;
+                        }
+                        raw.push(Candidate {
+                            theta,
+                            rho: p0 + (bin as f64 + 0.5) * LSP_DBIN,
+                            z: scores[bin],
+                        });
+                    }
+                }
+            }
+        }
+        theta += LSP_TSTEP;
+    }
+    raw.sort_by(|left, right| right.z.abs().total_cmp(&left.z.abs()));
+    let mut selected: Vec<Candidate> = Vec::new();
+    for candidate in raw {
+        let duplicate = selected.iter().any(|other| {
+            let mut angular = (candidate.theta - other.theta).abs();
+            angular = angular.min(180.0 - angular);
+            angular < 3.0 && (candidate.rho - other.rho).abs() < 40.0
+        });
+        if !duplicate {
+            selected.push(Candidate {
+                z: 0.0,
+                ..candidate
+            });
+            if selected.len() >= LSP_SCAN_SEEDS {
+                break;
+            }
+        }
+    }
+    selected
+}
+
+/// Selects the union of top `LSP_NMEAS` candidates by coarse `|zs|` and top
+/// `LSP_NZ` candidates by `cell-Z`, matching upstream 2.7.117-D so faint long
+/// trails with strong cell-map support are not dropped before full measurement.
+fn select_union_candidates(screened: &[(f64, f64, f64, f64)]) -> Vec<(f64, f64)> {
+    let key = |theta: f64, rho: f64| -> (i64, i64) {
+        ((theta * 100.0).round() as i64, (rho * 10.0).round() as i64)
+    };
+    let mut selected = Vec::new();
+    let mut seen = HashSet::new();
+    for &(_, theta, rho, _) in screened.iter().take(LSP_NMEAS) {
+        if seen.insert(key(theta, rho)) {
+            selected.push((theta, rho));
+        }
+    }
+    let mut by_cell_z: Vec<&(f64, f64, f64, f64)> = screened.iter().collect();
+    by_cell_z.sort_by(|left, right| {
+        right
+            .3
+            .total_cmp(&left.3)
+            .then_with(|| right.0.total_cmp(&left.0))
+            .then_with(|| right.1.total_cmp(&left.1))
+            .then_with(|| right.2.total_cmp(&left.2))
+    });
+    for &&(_, theta, rho, _) in by_cell_z.iter().take(LSP_NZ) {
+        if seen.insert(key(theta, rho)) {
+            selected.push((theta, rho));
+        }
+    }
+    selected
+}
+
 fn strip_with(
     width: usize,
     height: usize,
@@ -841,7 +981,11 @@ fn peak_of(row: &[f64], d: &[f64], wsearch: f64) -> Peak {
         .iter()
         .map(|&index| {
             let value = row[index] - base;
-            if value.is_finite() { value } else { 0.0 }
+            if value.is_finite() {
+                value
+            } else {
+                0.0
+            }
         })
         .collect();
     if y.is_empty() {
@@ -1384,19 +1528,26 @@ fn find_auto(
     let Some(field) = build_field(image, width, height, LSP_DS, step, LSP_HP_PX, LSP_Q) else {
         return Vec::new();
     };
-    let candidates = candidates(&field);
+    let mut candidates = candidates(&field);
+    candidates.extend(seed_scan(&field));
     let mut screened = Vec::new();
     for candidate in candidates {
         if let Some((rho, zs)) =
             coarse_rho(image, width, height, candidate.theta, candidate.rho, sigma)
         {
-            screened.push((zs.abs(), candidate.theta, rho));
+            screened.push((zs.abs(), candidate.theta, rho, candidate.z));
         }
     }
-    screened.sort_by(|left, right| right.0.total_cmp(&left.0));
-    screened.truncate(LSP_NMEAS);
+    screened.sort_by(|left, right| {
+        right
+            .0
+            .total_cmp(&left.0)
+            .then_with(|| right.3.total_cmp(&left.3))
+            .then_with(|| right.1.total_cmp(&left.1))
+            .then_with(|| right.2.total_cmp(&left.2))
+    });
     let mut accepted: Vec<Structure> = Vec::new();
-    for (_, theta, rho) in screened {
+    for (theta, rho) in select_union_candidates(&screened) {
         let Some(structure) = measure(image, width, height, theta, rho, sigma, MEASURE_FULL) else {
             continue;
         };
@@ -1662,8 +1813,8 @@ fn frame_gate(
     let radians = structure.theta.to_radians();
     let c = radians.cos();
     let s = radians.sin();
-    let r0 = chord.0.0 * c + chord.0.1 * s;
-    let r1 = chord.1.0 * c + chord.1.1 * s;
+    let r0 = chord.0 .0 * c + chord.0 .1 * s;
+    let r1 = chord.1 .0 * c + chord.1 .1 * s;
     let span = width as f64 + height as f64;
     let rmin = r0.min(r1) - 0.05 * span;
     let rmax = r0.max(r1) + 0.05 * span;
@@ -1746,21 +1897,6 @@ pub(crate) fn process_image(
         let changed = apply_band(pixels, width, height, &structure, 4.0);
         report.pixels += changed;
         report.structures += 1;
-        if changed > 0 {
-            if let Some(second) = measure(
-                pixels,
-                width,
-                height,
-                structure.theta,
-                structure.rho,
-                structure.sig,
-                MEASURE_SECOND,
-            ) {
-                if second.zsum.abs() > 6.0 {
-                    report.pixels += apply_band(pixels, width, height, &second, 4.0);
-                }
-            }
-        }
     }
     report
 }
@@ -1909,5 +2045,28 @@ mod tests {
             &clean,
             Some(1.0)
         ));
+    }
+
+    #[test]
+    fn union_candidate_selection_retains_high_cell_z_low_coarse_z_trail() {
+        let mut screened = Vec::new();
+        for index in 0..20 {
+            screened.push((
+                40.0 - index as f64,
+                index as f64 * 4.0,
+                100.0 + index as f64,
+                5.0,
+            ));
+        }
+        // Low-contrast long trail ranks below top 12 by |zs|, yet leads cell-Z.
+        screened.push((7.5, 156.95, -3484.4, 28.0));
+        screened.sort_by(|left, right| right.0.total_cmp(&left.0));
+        let selected = select_union_candidates(&screened);
+        assert!(
+            selected
+                .iter()
+                .any(|&(theta, rho)| (theta - 156.95).abs() < 1e-6 && (rho + 3484.4).abs() < 1e-6),
+            "high cell-Z candidate must be preserved by the union selector"
+        );
     }
 }

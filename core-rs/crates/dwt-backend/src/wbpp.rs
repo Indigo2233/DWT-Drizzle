@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::DrizzleConfig;
 use crate::frame::Frame;
 use crate::geometry::SimilarityTransform;
-use crate::pws::{FrameMetrics, estimate_noise, select_median};
+use crate::pws::{estimate_noise, select_median, FrameMetrics};
 use crate::register::{
-    RegistrationConfig, Star, detect_stars, estimate_fwhm, fit_field_correction, guide_centroid,
-    match_stars, register_sequence,
+    detect_stars, estimate_fwhm, fit_field_correction, guide_centroid, match_stars,
+    register_sequence, RegistrationConfig, Star,
 };
 use crate::rfield::RFieldMode;
 
@@ -165,6 +165,8 @@ pub struct WbppRunResult {
     pub registered_frames: usize,
     pub integrated_frames: usize,
     pub quality_rejected_frames: usize,
+    #[serde(default)]
+    pub satellite_trail_frames: usize,
     pub field_corrected_frames: usize,
     pub field_median_residual_before: Option<f32>,
     pub field_median_residual_after: Option<f32>,
@@ -209,6 +211,8 @@ pub struct WbppOptions {
     pub fwhm_max: f32,
     #[serde(default = "default_auto_reject_frames")]
     pub auto_reject_frames: bool,
+    #[serde(default = "default_reject_satellite_trails")]
+    pub reject_satellite_trails: bool,
     #[serde(default = "default_field_correction")]
     pub field_correction: bool,
     #[serde(default)]
@@ -256,6 +260,7 @@ impl Default for WbppOptions {
             registration_stars: default_registration_stars(),
             fwhm_max: 0.0,
             auto_reject_frames: default_auto_reject_frames(),
+            reject_satellite_trails: default_reject_satellite_trails(),
             field_correction: default_field_correction(),
             stack_workers: 0,
             allow_missing_xdrz: true,
@@ -307,6 +312,10 @@ fn default_registration_stars() -> usize {
 }
 
 fn default_auto_reject_frames() -> bool {
+    true
+}
+
+fn default_reject_satellite_trails() -> bool {
     true
 }
 
@@ -628,6 +637,8 @@ pub fn run_calibrated_pws_with_progress(
     let mut measured_fwhm = Vec::with_capacity(input_count);
     let mut usable = Vec::with_capacity(input_count);
     let mut warnings = Vec::new();
+    let mut satellite_trail_frames = 0_usize;
+    let mut fwhm_rejected_frames = 0_usize;
     if mapped_frames {
         warnings.push(
             "Low-memory mode: calibrated frames are memory-mapped; expect additional disk I/O."
@@ -651,6 +662,19 @@ pub fn run_calibrated_pws_with_progress(
             Frame::new(shape.width, shape.height, pixels)
                 .map_err(|error| WbppError::Message(error.to_string()))?
         };
+        if request.options.reject_satellite_trails {
+            let (trail_pixels, longest_px) = quality::satellite_trail_pixels(&raster);
+            if trail_pixels > 0 {
+                satellite_trail_frames += 1;
+                warnings.push(format!(
+                    "Skipping {}: satellite trail detected (longest {:.0} px)",
+                    frame.source.display(),
+                    longest_px
+                ));
+                progress("Reading and measuring frames", index + 1, input_count);
+                continue;
+            }
+        }
         let stars = detect_stars(&raster, registration)
             .map_err(|error| WbppError::Message(error.to_string()))?;
         // The WBPP PSF measurement is less sensitive to isolated pixel peaks
@@ -658,6 +682,7 @@ pub fn run_calibrated_pws_with_progress(
         let fwhm = positive(frame.fwhm).or_else(|| positive(estimate_fwhm(&raster, &stars)));
         let limit = request.options.fwhm_max;
         if limit > 0.0 && !fwhm.is_some_and(|value| value <= limit) {
+            fwhm_rejected_frames += 1;
             let measured =
                 fwhm.map_or_else(|| "unavailable".into(), |value| format!("{value:.2} px"));
             warnings.push(format!(
@@ -681,6 +706,17 @@ pub fn run_calibrated_pws_with_progress(
         progress("Reading and measuring frames", index + 1, input_count);
     }
     if usable.is_empty() {
+        if satellite_trail_frames == input_count {
+            return Err(WbppError::Message(
+                "All input frames were rejected by satellite trail detection".into(),
+            ));
+        }
+        if fwhm_rejected_frames > 0 && satellite_trail_frames > 0 {
+            return Err(WbppError::Message(format!(
+                "No usable frames remained after FWHM ({:.2} px) and satellite trail filtering",
+                request.options.fwhm_max
+            )));
+        }
         return Err(WbppError::Message(format!(
             "No frames met the FWHM limit of {:.2} px",
             request.options.fwhm_max
@@ -1033,6 +1069,7 @@ pub fn run_calibrated_pws_with_progress(
         registered_frames: registered_count,
         integrated_frames: transforms.iter().flatten().count(),
         quality_rejected_frames,
+        satellite_trail_frames,
         field_corrected_frames: corrections.iter().flatten().count(),
         field_median_residual_before: select_median(
             &mut corrections
@@ -1468,11 +1505,9 @@ mod tests {
         catalog[0].peak = 0.1;
         let selected = trail_reference_stars(&catalog);
         assert!(selected.len() >= 20);
-        assert!(
-            selected
-                .iter()
-                .all(|star| (star.x - catalog[0].x).hypot(star.y - catalog[0].y) >= 25.0)
-        );
+        assert!(selected
+            .iter()
+            .all(|star| (star.x - catalog[0].x).hypot(star.y - catalog[0].y) >= 25.0));
         assert_eq!(
             catalog.iter().map(|star| star.peak).fold(0.0, f64::max),
             1.0
@@ -1488,6 +1523,7 @@ mod tests {
             "noise_normalized_rejection",
             "large_scale_rejection",
             "large_scale_frame_gate",
+            "reject_satellite_trails",
         ] {
             object.remove(key);
         }
@@ -1496,6 +1532,7 @@ mod tests {
         assert!(parsed.noise_normalized_rejection);
         assert!(parsed.large_scale_rejection);
         assert!(parsed.large_scale_frame_gate);
+        assert!(parsed.reject_satellite_trails);
     }
 
     #[test]
@@ -1604,12 +1641,10 @@ mod tests {
         assert_eq!(result.frame_count, 2);
         assert_eq!(result.registered_frames, 1);
         assert_eq!(result.xdrz_transforms, 0);
-        assert!(
-            result
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("Ignoring XDRZ seed"))
-        );
+        assert!(result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Ignoring XDRZ seed")));
         assert!(output.iter().any(|value| (*value - 1.5).abs() < 1.0e-5));
         fs::remove_dir_all(root).expect("remove test directory");
     }
@@ -1700,24 +1735,20 @@ mod tests {
             },
         };
         request.options.drizzle_pixfrac = 0.0;
-        assert!(
-            validate_request(&request)
-                .expect_err("zero pixfrac must be rejected")
-                .to_string()
-                .contains("pixfrac")
-        );
+        assert!(validate_request(&request)
+            .expect_err("zero pixfrac must be rejected")
+            .to_string()
+            .contains("pixfrac"));
         request.options.drizzle_pixfrac = 1.0;
         let result = run_calibrated_pws(&request).expect("run calibrated PWS");
         assert_eq!(result.frame_count, 2);
         assert_eq!(result.registered_frames, 2);
         assert_eq!(result.xdrz_transforms, 0);
         assert_eq!(result.sharp_reference_frames, 2);
-        assert!(
-            result
-                .warnings
-                .iter()
-                .all(|warning| warning.starts_with("Low-memory mode"))
-        );
+        assert!(result
+            .warnings
+            .iter()
+            .all(|warning| warning.starts_with("Low-memory mode")));
         let output = read_f32_le(
             &result.output_raster,
             result.raster_shape[0] * result.raster_shape[1],
@@ -1737,11 +1768,10 @@ mod tests {
         assert_eq!(with_failed.frame_count, 3);
         assert_eq!(with_failed.registered_frames, 2);
         assert_eq!(with_failed.integrated_frames, 2);
-        assert!(
-            with_failed.warnings.iter().any(
-                |warning| warning.contains("no-stars.xisf: registration could not be verified")
-            )
-        );
+        assert!(with_failed
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("no-stars.xisf: registration could not be verified")));
         for (actual, expected) in [
             (&with_failed.output_raster, &result.output_raster),
             (&with_failed.output_neff, &result.output_neff),
@@ -1770,6 +1800,126 @@ mod tests {
         request.options.fwhm_max = 1.0;
         let error = run_calibrated_pws(&request).expect_err("FWHM limit should reject every frame");
         assert!(error.to_string().contains("No frames met the FWHM limit"));
+        fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[test]
+    fn calibrated_path_rejects_satellite_trail_frame_before_stacking() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("dwt-wbpp-sat-trail-{suffix}"));
+        let rasters = root.join("rasters");
+        fs::create_dir_all(&rasters).expect("create rasters");
+        let size = 512;
+        let base = [
+            (70.0, 80.0),
+            (140.0, 65.0),
+            (210.0, 95.0),
+            (310.0, 120.0),
+            (420.0, 90.0),
+            (95.0, 210.0),
+            (190.0, 240.0),
+            (285.0, 220.0),
+            (390.0, 255.0),
+            (120.0, 360.0),
+            (235.0, 390.0),
+            (345.0, 370.0),
+            (440.0, 410.0),
+            (165.0, 455.0),
+            (310.0, 450.0),
+            (400.0, 170.0),
+        ];
+        let mut rng_state = 19_u64;
+        let mut next_noise = || {
+            rng_state = rng_state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let u = ((rng_state >> 11) as f64) / ((1_u64 << 53) as f64);
+            ((u - 0.5) * 0.002) as f32
+        };
+        let clean_a = render_star_field(size, size, &base);
+        let mut clean_a_pixels = clean_a.pixels().to_vec();
+        for pixel in &mut clean_a_pixels {
+            *pixel += next_noise();
+        }
+        let mut clean_b_pixels = clean_a.pixels().to_vec();
+        for pixel in &mut clean_b_pixels {
+            *pixel += next_noise();
+        }
+        let mut trailed_pixels = clean_a.pixels().to_vec();
+        let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+        for y in 0..size {
+            let dy = y as f64 - 256.0;
+            for x in 0..size {
+                let dx = x as f64 - 256.0;
+                let along = (dx + dy) * inv_sqrt2;
+                let perp = (dx - dy) * inv_sqrt2;
+                trailed_pixels[y * size + x] += next_noise();
+                if along.abs() <= 300.0 && perp.abs() <= 4.0 {
+                    trailed_pixels[y * size + x] += 1.0;
+                }
+            }
+        }
+        write_f32_le(&rasters.join("a.f32le"), &clean_a_pixels).expect("write a");
+        write_f32_le(&rasters.join("b.f32le"), &clean_b_pixels).expect("write b");
+        write_f32_le(&rasters.join("sat.f32le"), &trailed_pixels).expect("write sat");
+        let make_frame = |name: &str, raster: &str| WbppFrame {
+            source: PathBuf::from(name),
+            registered: None,
+            xdrz: None,
+            has_xdrz: false,
+            fwhm: Some(2.5),
+            noise: Some(0.001),
+            signal: Some(1.0),
+            exposure: Some(10.0),
+            observation_timestamp_ms: None,
+            raster: Some(rasters.join(raster)),
+            enabled: true,
+            background: None,
+        };
+        let mut request = WbppCommand {
+            schema: "dwt-wbpp-command/1".to_string(),
+            source: "test".to_string(),
+            calibrated_directory: root.clone(),
+            registered_directory: None,
+            output_directory: root.join("out-drop"),
+            frames: vec![
+                make_frame("a.xisf", "a.f32le"),
+                make_frame("sat.xisf", "sat.f32le"),
+                make_frame("b.xisf", "b.f32le"),
+            ],
+            raster: WbppRaster {
+                directory: rasters,
+                file_extension: "f32le".to_string(),
+                width: size,
+                height: size,
+                dtype: "float32-le".to_string(),
+            },
+            options: WbppOptions {
+                rejection_sigma: 0.0,
+                drizzle_scale: 1.0,
+                large_scale_rejection: false,
+                stack_workers: 1,
+                ..WbppOptions::default()
+            },
+        };
+        let dropped = run_calibrated_pws(&request).expect("run with satellite trail drop");
+        assert_eq!(dropped.frame_count, 3);
+        assert_eq!(dropped.satellite_trail_frames, 1);
+        assert_eq!(dropped.registered_frames, 2);
+        assert_eq!(dropped.integrated_frames, 2);
+        assert!(dropped
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("sat.xisf: satellite trail detected")));
+
+        request.options.reject_satellite_trails = false;
+        request.output_directory = root.join("out-keep");
+        let kept = run_calibrated_pws(&request).expect("run without satellite trail drop");
+        assert_eq!(kept.satellite_trail_frames, 0);
+        assert_eq!(kept.integrated_frames, 3);
         fs::remove_dir_all(root).expect("remove test directory");
     }
 

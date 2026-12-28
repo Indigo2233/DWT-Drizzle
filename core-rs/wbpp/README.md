@@ -136,6 +136,7 @@ WBPP provides the input files, output directory, filter groups, and debayering.
 | `frameLimit` | `0` | Use the first N active frames in each WBPP group. Zero uses all. |
 | `fwhmMax` | `0` | FWHM limit in input pixels. Positive values reject frames above the limit or without a valid measurement. |
 | `autoRejectFrames` | `true` | Reject isolated low-throughput or trailed frames after registration and before reference construction. |
+| `rejectSatelliteTrails` | `true` | Drop whole calibrated frames containing long narrow straight satellite, meteor, or aircraft streaks before registration, FWHM statistics, and PWS weighting. |
 | `fieldCorrection` | `true` | Refine registration with a bounded quadratic correction when held-out stars confirm lower residuals. |
 | `excludeFrames` | `[]` | Legacy JSON setting for paths to omit before raster export. |
 | `referenceFrames` | `0` | Number of sharp registered frames used for the median reference. Zero uses up to eight. |
@@ -143,7 +144,7 @@ WBPP provides the input files, output directory, filter groups, and debayering.
 | `rejectionFraction` | `1/3` | Maximum rejected fraction at a pixel. Single-sided upper outliers may use up to 70%; otherwise, if more samples are flagged, the stack keeps all samples at that pixel. |
 | `maxShare` | `0.25` | Maximum PWS weight share of any single frame. The total log weight is clamped symmetrically. Zero disables the cap. If the requested share is below the minimum achievable `1/N`, the cap is skipped. |
 | `noiseNormalizedRejection` | `true` | Normalize each frame's rejection residual and detail allowance by that frame's measured background noise. |
-| `largeScaleRejection` | `true` | After stacking, detect and additively subtract faint straight structures such as residual satellite trails. Requires `rejectionSigma > 0` and at least three integrated frames. |
+| `largeScaleRejection` | `true` | After stacking, detect and additively subtract faint straight structures such as residual satellite trails using union candidate ranking (`\|zs\|` top 12 ∪ `cell-Z` top 10), supplementary global coarse scan seeds, and single-pass band subtraction. Requires `rejectionSigma > 0` and at least three integrated frames. |
 | `largeScaleFrameGate` | `true` | Validate each large-scale structure in a subset of input frames before subtraction. |
 | `stackWorkers` | `0` | Drizzle worker limit, up to eight. Zero uses the automatic limit. |
 | `snrExponent`, `snrClip` | `2`, `3` | Background SNR exponent B and SNR weight clipping bound. |
@@ -179,14 +180,20 @@ dwt-backend wbpp-pws <request.json> <result.json>
 The Pipeline Builder request uses the `dwt-wbpp-command/1` schema. It records
 the calibrated frame paths, float32 rasters, exposure times, and available WBPP
 quality measurements and observation timestamps. For automatic frame rejection,
-Rust compares local-sky-subtracted apertures of at least 20 matching stars.
+Rust first screens each calibrated frame for long straight satellite streaks
+(2× subsampled box high-pass, 6σ connected components, length ≥ 400 px, axis
+ratio ≥ 12, fill ratio ≤ 0.45) when `rejectSatelliteTrails` is enabled, dropping
+hit frames before star detection, registration, and PWS weight derivation. For
+post-registration quality screening, Rust compares local-sky-subtracted apertures
+of at least 20 matching stars.
 It rejects a frame when the median relative flux is at most 70% of the local
 trend and at most 85% of each side's baseline. Two measured exposures on either
 side must be nearby in time. Rust also measures thresholded second moments of
 at least 5 matching stars and rejects a frame when its median major/minor axis
 ratio exceeds 1.4 times the lower-half group baseline, with a minimum limit of
 1.50. The process log identifies each rejected frame and reports separate
-registration and integration counts. On the Drizzle grid, pixel rejection uses
+registration, satellite-trail, quality-rejection, and integration counts. On the
+Drizzle grid, pixel rejection ignores non-finite samples and uses
 per-frame noise normalization, a per-64-row-band P99.9 detail allowance
 estimated from matched star-core pixels, and hot-pixel rejection under the
 configured sigma multiplier and maximum rejected fraction. Sky-region pixels
@@ -194,9 +201,11 @@ configured sigma multiplier and maximum rejected fraction. Sky-region pixels
 single-sided outliers may pass the normal rejection fraction gate up to 70% of
 the frames. The PWS weight exponent is clamped so one frame cannot exceed the
 configured share. After stacking, large-scale structure rejection detects
-faint straight features, validates them against sampled frames unless disabled,
-and subtracts their measured band profile. The result JSON records
-`large_scale_structures` and `large_scale_pixels`. XDRZ 1.0 matrices map
+faint straight features (using `|zs|` top-12 ∪ `cell-Z` top-10 candidate union
+and global coarse strip scan seeds), validates them against sampled frames
+unless disabled, and subtracts their measured band profile in a single pass.
+The result JSON records `satellite_trail_frames`, `large_scale_structures`, and
+`large_scale_pixels`. XDRZ 1.0 matrices map
 reference to source. All `.f32le` and `.u32le` files are removed after the XISF
 products have been written. The group directory retains `wbpp-request.json` and
 `dwt-result.json` for diagnostics.
@@ -208,7 +217,9 @@ reference = inverse(M) * source
 
 When XDRZ seeds are enabled, Rust inverts the matrices and converts them to the
 chosen reference frame's coordinates. It refines the initial transforms with
-stars from the calibrated frames. Invalid files produce a warning and the
+stars from the calibrated frames, and arbitrates against self-registration when
+an XDRZ seed or refined transform shows a scale deviation above 0.3%. Invalid
+files produce a warning and the
 affected frames use Rust self-registration.
 
 Field correction uses unsaturated guide-star centroids across the image. A

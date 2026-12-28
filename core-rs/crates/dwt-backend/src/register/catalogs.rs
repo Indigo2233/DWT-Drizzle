@@ -1,11 +1,12 @@
 use super::{
-    RegistrationConfig, Star, fit_similarity, match_stars, median, refine_stars, register_stars,
+    fit_similarity, match_stars, median, refine_stars, register_stars, RegistrationConfig, Star,
 };
 use crate::geometry::SimilarityTransform;
 use std::cell::OnceCell;
 
 const TRIANGLE_TOLERANCE: f64 = 0.03;
 const INLIER_RADIUS: f64 = 2.5;
+const XDRZ_SCALE_ARBITRATION_THRESHOLD: f64 = 3.0e-3;
 
 #[derive(Default)]
 pub(crate) struct RegistrationCounts {
@@ -159,11 +160,24 @@ pub(crate) fn register_sequence(
             let seed = seeds[index]
                 .zip(reference_seed)
                 .and_then(|(source, inverse)| source.compose(inverse).ok());
-            if let Some(result) =
-                seed.and_then(|seed| refine_stars(reference, stars, seed, config, 12.0).ok())
-            {
-                counts.xdrz += 1;
-                return Some(result.transform);
+            if let Some(seed) = seed {
+                if let Ok(xdrz_result) = refine_stars(reference, stars, seed, config, 12.0) {
+                    let scale_suspect = (seed.scale - 1.0).abs() > XDRZ_SCALE_ARBITRATION_THRESHOLD
+                        || (xdrz_result.transform.scale - 1.0).abs()
+                            > XDRZ_SCALE_ARBITRATION_THRESHOLD;
+                    if scale_suspect {
+                        if let Ok(self_result) = register_stars(reference, stars, config) {
+                            let prefer_self = self_result.matches > xdrz_result.matches
+                                || (self_result.matches == xdrz_result.matches
+                                    && self_result.rms < xdrz_result.rms);
+                            if prefer_self {
+                                return Some(self_result.transform);
+                            }
+                        }
+                    }
+                    counts.xdrz += 1;
+                    return Some(xdrz_result.transform);
+                }
             }
             if let Ok(result) = register_stars(reference, stars, config) {
                 return Some(result.transform);
@@ -240,7 +254,11 @@ pub(crate) fn register_sequence(
             .windows(2)
             .map(|window| {
                 let (a, b) = (window[0].0, window[1].0);
-                if b - a > 3 { None } else { pair(b, a) }
+                if b - a > 3 {
+                    None
+                } else {
+                    pair(b, a)
+                }
             })
             .collect();
         for (index, transform) in adjust_chain(&nodes, &edges, &chained, reference_index) {
@@ -372,5 +390,49 @@ mod tests {
         assert_eq!(result[0].0, 1);
         assert!((result[0].1.tx - 10.0).abs() < 0.03);
         assert!((result[1].1.tx - 20.0).abs() < 0.03);
+    }
+
+    #[test]
+    fn xdrz_scale_outlier_is_arbitrated_against_self_registration() {
+        // 30 reference stars spanning a 1000x1000 field.
+        let reference: Vec<_> = (0..30)
+            .map(|i| Star {
+                x: 40.0 + f64::from((i * i * 73 + i * 97) % 920),
+                y: 40.0 + f64::from((i * i * 53 + i * 113) % 920),
+                peak: 10.0 - i as f64 * 0.1,
+            })
+            .collect();
+        let truth = SimilarityTransform::new(1.0, 0.0, 6.0, -4.0).expect("truth");
+        let inverse = truth.inverse().expect("inverse");
+        let frame: Vec<_> = reference
+            .iter()
+            .map(|star| {
+                let (x, y) = inverse.apply(star.x, star.y);
+                Star {
+                    x,
+                    y,
+                    peak: star.peak,
+                }
+            })
+            .collect();
+        // Contaminate the XDRZ seed with a 2% scale offset (like upstream 2.7.140-D's 0.9816 cluster).
+        let bad_seed = SimilarityTransform::new(0.98, 0.0, 6.0, -4.0).expect("bad seed");
+        let seeds = [Some(SimilarityTransform::identity()), Some(bad_seed)];
+        let catalogs = [reference, frame];
+        let (transforms, _counts) = register_sequence(
+            &catalogs,
+            &seeds,
+            0,
+            RegistrationConfig::default(),
+            &mut |_, _, _| {},
+        );
+        let solved = transforms[1].expect("frame registered");
+        assert!(
+            (solved.scale - 1.0).abs() < 1.0e-4,
+            "scale arbitration should recover 1.0, got {}",
+            solved.scale
+        );
+        assert!((solved.tx - 6.0).abs() < 1.0e-2);
+        assert!((solved.ty + 4.0).abs() < 1.0e-2);
     }
 }

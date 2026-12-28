@@ -73,7 +73,7 @@ if (!$BackendPath)
             throw "Cargo not found. Install Rust from https://rustup.rs/ or pass -BackendPath with a Windows dwt-backend.exe."
         }
         $targetDir = Join-Path $core "target"
-        cargo build --manifest-path (Join-Path $core "Cargo.toml") --target-dir $targetDir --release --locked --bin dwt-backend
+        cargo build --manifest-path (Join-Path $core "Cargo.toml") --target-dir $targetDir -p dwt-backend --release --locked --bin dwt-backend
         if ($LASTEXITCODE -ne 0)
         {
             throw "The Rust backend build failed (exit $LASTEXITCODE)."

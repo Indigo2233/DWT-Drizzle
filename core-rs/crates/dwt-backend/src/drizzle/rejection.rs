@@ -5,7 +5,7 @@ use std::{
     thread,
 };
 
-use super::{DrizzleResult, DropProjector, MIN_FRAME_COVERAGE, OutputTile, SimilarityCanvasPlan};
+use super::{DrizzleResult, DropProjector, OutputTile, SimilarityCanvasPlan, MIN_FRAME_COVERAGE};
 use crate::backend::SimilarityDrizzleRequest;
 use crate::config::RejectionConfig;
 use crate::error::{BackendError, BackendResult};
@@ -452,7 +452,10 @@ fn stack_band(
                     .iter()
                     .enumerate()
                     .filter(|(column, sample)| {
-                        bad[*column] && sample.area > 0.0 && sample.value > anchor
+                        bad[*column]
+                            && sample.area > 0.0
+                            && sample.value.is_finite()
+                            && sample.value > anchor
                     })
                     .count();
                 let lower = rejected - upper;
@@ -527,7 +530,7 @@ fn anchor_value(row: &[Sample], indices: &[usize], values: &mut Vec<f32>) -> f32
     values.clear();
     values.extend(indices.iter().filter_map(|&index| {
         let sample = row[index];
-        (sample.area > 0.0).then_some(sample.value)
+        (sample.area > 0.0 && sample.value.is_finite()).then_some(sample.value)
     }));
     select_median(values).unwrap_or(0.0)
 }
@@ -558,7 +561,7 @@ fn winsor_scale(
         for (column, sample) in row
             .iter()
             .enumerate()
-            .filter(|(_, sample)| sample.area > 0.0)
+            .filter(|(_, sample)| sample.area > 0.0 && sample.value.is_finite())
         {
             count += 1;
             let normalized = (f64::from(sample.value) - f64::from(anchors[pixel]))
@@ -577,7 +580,7 @@ fn winsor_scale(
         for (column, sample) in row
             .iter()
             .enumerate()
-            .filter(|(_, sample)| sample.area > 0.0)
+            .filter(|(_, sample)| sample.area > 0.0 && sample.value.is_finite())
         {
             let deviation = (f64::from(sample.value) - f64::from(anchors[pixel])).abs()
                 / frame_sigmas[column].max(1.0e-12);
@@ -691,7 +694,7 @@ fn band_detail_allowance(
                         let signal = anchor - sky;
                         for (column, quantile) in quantiles.iter_mut().enumerate() {
                             let sample = samples[pixel][column];
-                            if sample.area > 0.0 {
+                            if sample.area > 0.0 && sample.value.is_finite() {
                                 let ratio = (sample.value - anchor).abs() / signal;
                                 if ratio.is_finite() {
                                     quantile.push(ratio);
@@ -790,7 +793,7 @@ mod tests {
     use super::*;
     use crate::config::{DrizzleConfig, PwsConfig};
     use crate::geometry::SimilarityTransform;
-    use crate::pws::{FrameMetrics, derive_pws_weights};
+    use crate::pws::{derive_pws_weights, FrameMetrics};
 
     #[test]
     fn top_quantile_matches_linear_percentile_when_capped() {
@@ -1173,6 +1176,88 @@ mod tests {
         assert_eq!(unit.frame_count[7], FRAMES as u32);
         assert_eq!(scaled.frame_count[7], FRAMES as u32);
         assert!((unit.image.pixels()[0] - scaled.image.pixels()[0]).abs() < 1.0e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn non_finite_samples_are_excluded_from_anchor_scale_and_stack() -> BackendResult<()> {
+        let row = [
+            Sample {
+                value: f32::NAN,
+                area: 1.0,
+            },
+            Sample {
+                value: 2.0,
+                area: 1.0,
+            },
+            Sample {
+                value: 4.0,
+                area: 1.0,
+            },
+            Sample {
+                value: f32::INFINITY,
+                area: 1.0,
+            },
+        ];
+        let mut values = Vec::new();
+        let anchor = anchor_value(&row, &[0, 1, 2, 3], &mut values);
+        assert_eq!(anchor, 3.0);
+
+        let scale = winsor_scale(&[row.to_vec()], &[anchor], 1, 3.5, &[1.0; 4]);
+        assert!(scale.is_finite() && scale > 0.0);
+
+        let (width, height) = (16, 16);
+        let mut frames = Vec::new();
+        for i in 0..4 {
+            let mut pixels = vec![2.0_f32; width * height];
+            if i == 0 {
+                pixels[5 * width + 5] = f32::NAN;
+                pixels[6 * width + 6] = f32::INFINITY;
+            }
+            frames.push(Frame::new(width, height, pixels)?);
+        }
+        let transforms = [Some(SimilarityTransform::identity()); 4];
+        let shape = ImageShape::new(width, height)?;
+        let plan = super::super::plan_similarity_canvas(shape, &transforms, 1.0, 0.0)?;
+        let regions = vec![0.0_f32; width * height];
+        let metrics = [FrameMetrics {
+            fwhm: 1.0,
+            noise: 1.0,
+            flux: None,
+        }; 4];
+        let weights = derive_pws_weights(&metrics, PwsConfig::default())?;
+        let request = SimilarityDrizzleRequest {
+            frames: &frames,
+            transforms: &transforms,
+            region_scores: &regions,
+            weights: &weights,
+            config: DrizzleConfig {
+                scale: 1.0,
+                pixfrac: 1.0,
+                margin: 0.0,
+            },
+        };
+        let result = stack_winsorized(
+            request,
+            plan,
+            RejectionConfig {
+                sigma_multiplier: 3.5,
+                max_fraction: 1.0 / 3.0,
+                sky: 2.0,
+                noise_normalized: true,
+                large_scale: false,
+                large_scale_frame_gate: false,
+            },
+            None,
+            1,
+            &[],
+            |_, _| {},
+        )?;
+        for index in [5 * width + 5, 6 * width + 6] {
+            assert!((result.image.pixels()[index] - 2.0).abs() < 1.0e-6);
+            assert_eq!(result.frame_count[index], 3);
+            assert!((result.neff[index] - 3.0).abs() < 1.0e-5);
+        }
         Ok(())
     }
 }

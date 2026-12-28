@@ -58,7 +58,7 @@ if [ -z "$backend" ]; then
             printf '%s\n' 'Cargo not found. Install Rust from https://rustup.rs/ or pass --backend with a macOS dwt-backend.' >&2
             exit 1
         fi
-        cargo build --manifest-path "$core/Cargo.toml" --target-dir "$core/target" --release --locked --bin dwt-backend
+        cargo build --manifest-path "$core/Cargo.toml" --target-dir "$core/target" -p dwt-backend --release --locked --bin dwt-backend
         backend="$core/target/release/dwt-backend"
     fi
 fi

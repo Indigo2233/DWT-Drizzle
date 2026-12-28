@@ -1,7 +1,7 @@
 use crate::frame::Frame;
 use crate::geometry::SimilarityTransform;
 use crate::pws::select_median;
-use crate::register::{Star, match_stars};
+use crate::register::{match_stars, Star};
 
 const MIN_MATCHED_STARS: usize = 20;
 const MAX_TREND_FRACTION: f32 = 0.70;
@@ -12,6 +12,12 @@ const TRAIL_WINDOW_RADIUS: isize = 16;
 const TRAIL_PEAK_FRACTION: f64 = 0.15;
 const TRAIL_BASELINE_MULTIPLIER: f32 = 1.4;
 const TRAIL_MINIMUM_ELONGATION: f32 = 1.5;
+const SATELLITE_TRAIL_DS: usize = 2;
+const SATELLITE_TRAIL_SIGMA: f64 = 6.0;
+const SATELLITE_TRAIL_MIN_LEN: f64 = 400.0;
+const SATELLITE_TRAIL_BOX_R: usize = 4;
+const SATELLITE_TRAIL_MIN_PIXELS: u64 = 24;
+const SATELLITE_TRAIL_MAX_FILL: f64 = 0.45;
 
 pub(super) struct Throughput {
     pub index: usize,
@@ -253,6 +259,256 @@ pub(super) fn trail_outliers(elongations: &[Option<f32>]) -> Vec<(usize, f32, f3
         .collect()
 }
 
+#[derive(Default, Clone, Copy)]
+struct ComponentStats {
+    count: u64,
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+    sx: f64,
+    sy: f64,
+    sxx: f64,
+    syy: f64,
+    sxy: f64,
+}
+
+impl ComponentStats {
+    fn push(&mut self, x: usize, y: usize) {
+        if self.count == 0 {
+            self.x0 = x;
+            self.x1 = x;
+            self.y0 = y;
+            self.y1 = y;
+        } else {
+            self.x0 = self.x0.min(x);
+            self.x1 = self.x1.max(x);
+            self.y0 = self.y0.min(y);
+            self.y1 = self.y1.max(y);
+        }
+        self.count += 1;
+        let xf = x as f64;
+        let yf = y as f64;
+        self.sx += xf;
+        self.sy += yf;
+        self.sxx += xf * xf;
+        self.syy += yf * yf;
+        self.sxy += xf * yf;
+    }
+}
+
+fn median_f64(values: &mut [f64]) -> Option<f64> {
+    let n = values.len();
+    if n == 0 {
+        return None;
+    }
+    let mid = n / 2;
+    values.select_nth_unstable_by(mid, f64::total_cmp);
+    if n % 2 == 1 {
+        Some(values[mid])
+    } else {
+        let lower = values[..mid]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        Some(0.5 * (lower + values[mid]))
+    }
+}
+
+/// Detects long narrow straight streaks (satellite, meteor, or aircraft trails)
+/// in one calibrated frame, matching the upstream 2.7.122-D `trail_pixels`
+/// algorithm while reading directly through `Frame::value_at` (compatible with
+/// memory-mapped frames) and tolerating isolated non-finite border pixels.
+///
+/// Returns `(covered_pixels, longest_trail_px)`. Clean frames return `(0, 0.0)`.
+pub(super) fn satellite_trail_pixels(frame: &Frame) -> (usize, f32) {
+    satellite_trail_pixels_with(
+        frame,
+        SATELLITE_TRAIL_DS,
+        SATELLITE_TRAIL_SIGMA,
+        SATELLITE_TRAIL_MIN_LEN,
+        SATELLITE_TRAIL_BOX_R,
+    )
+}
+
+fn satellite_trail_pixels_with(
+    frame: &Frame,
+    ds: usize,
+    sigma: f64,
+    min_len: f64,
+    box_r: usize,
+) -> (usize, f32) {
+    let width = frame.width();
+    let height = frame.height();
+    if width < 64 || height < 64 {
+        return (0, 0.0);
+    }
+    let ds = ds.max(1);
+    let hh = (height - 1) / ds + 1;
+    let ww = (width - 1) / ds + 1;
+    let mut sub = vec![f64::NAN; hh * ww];
+    let mut finite_sub = 0_usize;
+    for y in 0..hh {
+        let row = y * ds * width;
+        for x in 0..ww {
+            let value = f64::from(frame.value_at(row + x * ds));
+            if value.is_finite() {
+                sub[y * ww + x] = value;
+                finite_sub += 1;
+            }
+        }
+    }
+    if finite_sub * 2 < hh * ww {
+        return (0, 0.0);
+    }
+
+    let r = box_r.max(1);
+    let k = 2 * r + 1;
+    let hs = hh + 2 * r;
+    let ws = ww + 2 * r;
+    let stride = ws + 1;
+    let mut sum_prefix = vec![0.0_f64; (hs + 1) * stride];
+    let mut count_prefix = vec![0_u32; (hs + 1) * stride];
+    for y in 0..hs {
+        let sy = y.saturating_sub(r).min(hh - 1);
+        let mut row_sum = 0.0_f64;
+        let mut row_count = 0_u32;
+        for x in 0..ws {
+            let sx = x.saturating_sub(r).min(ww - 1);
+            let value = sub[sy * ww + sx];
+            if value.is_finite() {
+                row_sum += value;
+                row_count += 1;
+            }
+            let dst = (y + 1) * stride + (x + 1);
+            let above = y * stride + (x + 1);
+            sum_prefix[dst] = sum_prefix[above] + row_sum;
+            count_prefix[dst] = count_prefix[above] + row_count;
+        }
+    }
+
+    let mut highpass = vec![f64::NAN; hh * ww];
+    let mut finite_values = Vec::with_capacity(finite_sub);
+    for y in 0..hh {
+        for x in 0..ww {
+            let sample = sub[y * ww + x];
+            if !sample.is_finite() {
+                continue;
+            }
+            let c = count_prefix[(y + k) * stride + (x + k)] + count_prefix[y * stride + x]
+                - count_prefix[y * stride + (x + k)]
+                - count_prefix[(y + k) * stride + x];
+            if c == 0 {
+                continue;
+            }
+            let s = sum_prefix[(y + k) * stride + (x + k)]
+                - sum_prefix[y * stride + (x + k)]
+                - sum_prefix[(y + k) * stride + x]
+                + sum_prefix[y * stride + x];
+            let diff = sample - s / f64::from(c);
+            if diff.is_finite() {
+                highpass[y * ww + x] = diff;
+                finite_values.push(diff);
+            }
+        }
+    }
+    drop(sub);
+    drop(sum_prefix);
+    drop(count_prefix);
+
+    let Some(med) = median_f64(&mut finite_values).filter(|value| value.is_finite()) else {
+        return (0, 0.0);
+    };
+    for value in &mut finite_values {
+        *value = (*value - med).abs();
+    }
+    let Some(mad) = median_f64(&mut finite_values)
+        .map(|value| 1.4826 * value)
+        .filter(|value| value.is_finite() && *value > 0.0)
+    else {
+        return (0, 0.0);
+    };
+    drop(finite_values);
+    let threshold = sigma * mad;
+
+    let mut labels = vec![0_u32; hh * ww];
+    let mut stats = vec![ComponentStats::default()];
+    let mut stack = Vec::new();
+    for y0 in 0..hh {
+        for x0 in 0..ww {
+            let start = y0 * ww + x0;
+            if labels[start] != 0 || !highpass[start].is_finite() || highpass[start] <= threshold {
+                continue;
+            }
+            let id = stats.len() as u32;
+            labels[start] = id;
+            stack.clear();
+            stack.push(start);
+            let mut component = ComponentStats::default();
+            while let Some(index) = stack.pop() {
+                let x = index % ww;
+                let y = index / ww;
+                component.push(x, y);
+                let xi = x as isize;
+                let yi = y as isize;
+                for dy in -1_isize..=1 {
+                    for dx in -1_isize..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = xi + dx;
+                        let ny = yi + dy;
+                        if nx < 0 || ny < 0 || nx >= ww as isize || ny >= hh as isize {
+                            continue;
+                        }
+                        let next = ny as usize * ww + nx as usize;
+                        if labels[next] == 0
+                            && highpass[next].is_finite()
+                            && highpass[next] > threshold
+                        {
+                            labels[next] = id;
+                            stack.push(next);
+                        }
+                    }
+                }
+            }
+            stats.push(component);
+        }
+    }
+
+    let min_bbox = ((min_len / ds as f64 / 2.0) as usize).max(8);
+    let min_axis_ratio = 6.0 * ds as f64;
+    let mut total_pixels = 0_usize;
+    let mut longest = 0.0_f64;
+    for component in stats.iter().skip(1) {
+        let bw = component.x1 - component.x0 + 1;
+        let bh = component.y1 - component.y0 + 1;
+        if bw.max(bh) < min_bbox || component.count < SATELLITE_TRAIL_MIN_PIXELS {
+            continue;
+        }
+        let n = component.count as f64;
+        let cxx = (component.sxx - component.sx * component.sx / n) / (n - 1.0);
+        let cyy = (component.syy - component.sy * component.sy / n) / (n - 1.0);
+        let cxy = (component.sxy - component.sx * component.sy / n) / (n - 1.0);
+        let trace = cxx + cyy;
+        let det = cxx * cyy - cxy * cxy;
+        let disc = (trace * trace * 0.25 - det).max(0.0).sqrt();
+        let lmax = trace * 0.5 + disc;
+        let lmin = trace * 0.5 - disc;
+        if lmax <= 0.0 {
+            continue;
+        }
+        let axis_ratio = (lmax / lmin.max(1.0e-9)).sqrt();
+        let length = 3.5 * lmax.sqrt() * ds as f64;
+        let fill = n / (bw * bh) as f64;
+        if axis_ratio >= min_axis_ratio && length >= min_len && fill <= SATELLITE_TRAIL_MAX_FILL {
+            total_pixels += component.count as usize * ds * ds;
+            longest = longest.max(length);
+        }
+    }
+    (total_pixels, longest as f32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,11 +561,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![2, 4]
         );
-        assert!(
-            rejected
-                .iter()
-                .all(|&(_, elongation, limit)| elongation > 2.0 && limit < 1.8)
-        );
+        assert!(rejected
+            .iter()
+            .all(|&(_, elongation, limit)| elongation > 2.0 && limit < 1.8));
     }
 
     #[test]
@@ -350,5 +604,80 @@ mod tests {
         assert!((0.95..=1.05).contains(&round), "round ratio: {round}");
         let trailed = trail_elongation(&gaussian_frame(4.5, 1.5), positions).unwrap();
         assert!(trailed > 2.0, "trailed ratio: {trailed}");
+    }
+
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn uniform(&mut self) -> f64 {
+            (self.next_u64() >> 11) as f64 / (1_u64 << 53) as f64
+        }
+
+        fn gaussian(&mut self) -> f32 {
+            let u1 = self.uniform().max(1.0e-12);
+            let u2 = self.uniform();
+            ((-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()) as f32
+        }
+    }
+
+    fn synthetic_satellite_frame(seed: u64, length: f64, border_nans: bool) -> Frame {
+        let size = 512;
+        let mut rng = TestRng(seed);
+        let mut pixels = vec![0.0_f32; size * size];
+        for value in &mut pixels {
+            *value = rng.gaussian();
+        }
+        if length > 0.0 {
+            let center = 256.0_f64;
+            let half = length * 0.5;
+            let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+            for y in 0..size {
+                let dy = y as f64 - center;
+                for x in 0..size {
+                    let dx = x as f64 - center;
+                    let along = (dx + dy) * inv_sqrt2;
+                    let perp = (dx - dy) * inv_sqrt2;
+                    if along.abs() <= half && perp.abs() <= 4.0 {
+                        pixels[y * size + x] += 100.0;
+                    }
+                }
+            }
+        }
+        if border_nans {
+            for x in 0..size {
+                pixels[x] = f32::NAN;
+                pixels[(size - 1) * size + x] = f32::NAN;
+            }
+        }
+        Frame::new(size, size, pixels).unwrap()
+    }
+
+    #[test]
+    fn satellite_trail_detector_catches_long_streak_and_ignores_noise_and_short_lines() {
+        let streaked = synthetic_satellite_frame(7, 600.0, false);
+        let (pixels, longest) = satellite_trail_pixels(&streaked);
+        assert!(pixels > 0 && longest >= 580.0, "got ({pixels}, {longest})");
+
+        let clean = synthetic_satellite_frame(11, 0.0, false);
+        assert_eq!(satellite_trail_pixels(&clean), (0, 0.0));
+
+        let short = synthetic_satellite_frame(13, 200.0, false);
+        assert_eq!(satellite_trail_pixels(&short), (0, 0.0));
+
+        let streaked_with_nans = synthetic_satellite_frame(17, 600.0, true);
+        let (nan_pixels, nan_longest) = satellite_trail_pixels(&streaked_with_nans);
+        assert!(
+            nan_pixels > 0 && nan_longest >= 580.0,
+            "border NaNs must not hide satellite trail: ({nan_pixels}, {nan_longest})"
+        );
     }
 }

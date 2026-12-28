@@ -12,13 +12,18 @@ Winsorized rejection, and per-frame effective depth.
 The WBPP path follows the 2.7.102-D defaults for throughput weighting
 (`flux_power = 0`) and detail-region noise weighting (`detail_snr = 0`).
 It uses the upstream stride-two noise estimator and Winsorized scale,
-per-frame noise normalization, a single-frame share cap, sky-region one-sided
-rejection, and band-level P99.9 detail allowances. A post-stack large-scale
-structure rejection pass handles residual straight trails. Rust measures FWHM
+pre-registration whole-frame satellite trail rejection (`trail_drop`),
+per-frame noise normalization, non-finite sample filtering, a single-frame
+share cap, sky-region one-sided rejection, and band-level P99.9 detail
+allowances. A post-stack large-scale structure rejection pass uses union
+candidate ranking (`|zs|` top 12 ∪ `cell-Z` top 10), supplementary global
+coarse scan seeds, exact Drizzle inverse frame-domain validation, and
+single-pass subtraction to remove residual straight trails. Rust measures FWHM
 from stellar half-maximum profiles.
 The registration uses subpixel star positions, full-catalog verification,
-triangle matching, and neighbor-frame adjustment. The region field uses the
-median of the sharpest registered frames on the Drizzle grid.
+triangle matching, XDRZ scale-outlier arbitration, and neighbor-frame
+adjustment. The region field uses the median of the sharpest registered frames
+on the Drizzle grid.
 
 Open implementation areas include wgpu, raw CFA Drizzle, radial distortion,
 adaptive star-support dilation, background normalization, and alternate
@@ -36,10 +41,17 @@ core-rs/
     src/config.rs     algorithm parameters
     src/drizzle.rs    similarity-transform canvas and drop accumulation
     src/drizzle/lsp.rs large-scale straight-structure rejection
-    src/frame.rs      owned image buffer
+    src/eval.rs       standalone product evaluation helpers
+    src/frame.rs      owned and memory-mapped image buffer
+    src/framestore.rs resident and spilled frame storage for standalone jobs
     src/geometry.rs   similarity transforms and XDRZ inversion
+    src/job.rs        standalone desktop job pipeline
+    src/memplan.rs    adaptive memory planner for standalone jobs
     src/pws.rs        PWS weights and aligned stacking
     src/register.rs   star detection and self-registration
+    src/wbpp.rs       PixInsight WBPP calibrated-frame PWS entry point
+  crates/dwt-rs/      standalone Rust CLI stacker and wgpu backend
+  crates/dwt-gui/     native egui desktop front end
 ```
 
 ## LSPR (large-scale structure rejection)

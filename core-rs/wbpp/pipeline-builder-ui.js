@@ -12,6 +12,7 @@
       let seeds;
       let drizzle;
       let autoReject;
+      let rejectSatelliteTrails;
       let fieldCorrection;
       let autoCrop;
       let autoUpdate;
@@ -118,6 +119,16 @@
             rejectionQuality.add( largeScaleRejection );
             rejectionQuality.addStretch();
             page.sizer.add( rejectionQuality );
+
+            rejectSatelliteTrails = new CheckBox( page );
+            rejectSatelliteTrails.text = "Reject satellite-trail frames";
+            rejectSatelliteTrails.toolTip = "Drop whole calibrated frames containing long straight satellite, meteor, or aircraft trails before registration and weighting.";
+            rejectSatelliteTrails.checked = config.rejectSatelliteTrails;
+            let trailRow = new HorizontalSizer;
+            trailRow.spacing = 12;
+            trailRow.add( rejectSatelliteTrails );
+            trailRow.addStretch();
+            page.sizer.add( trailRow );
          }
          page.sizer.addStretch();
          tabs.addPage( page, title );
@@ -151,6 +162,7 @@
          settings.useXdrzSeeds = seeds.checked;
          settings.drizzleEnabled = drizzle.checked;
          settings.autoRejectFrames = autoReject.checked;
+         settings.rejectSatelliteTrails = rejectSatelliteTrails.checked;
          settings.fieldCorrection = fieldCorrection.checked;
          settings.noiseNormalizedRejection = noiseNormalized.checked;
          settings.largeScaleRejection = largeScaleRejection.checked;
