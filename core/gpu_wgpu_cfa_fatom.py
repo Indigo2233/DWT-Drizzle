@@ -8,8 +8,8 @@ float 缓冲；每条带把帧数据上传一次，三遍扫描都在显存里�
 
 三遍：
   pass0  Σw, Σwv, Σw²      → μ
-  pass1  Σw·min(|v−μ|,3σ)  → winsor 尺度 s = 1.15·Σw|dev|/Σw
-  pass2  只保留 |v−μ| ≤ k·s → Σw, Σwv, Σw²（成品）
+  pass1  Σw·min(|v-μ|,3σ)  → winsor 尺度 s = 1.15·Σw|dev|/Σw
+  pass2  只保留 |v-μ| ≤ k·s → Σw, Σwv, Σw²（成品）
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ struct QP {
   y_off: u32, c0: u32, r0: u32, mask: u32,
   P: f32, lnc: f32, lns: f32, wa: f32, wb: f32, has_r: f32, kclip: f32,
   mode: f32, s_off: u32, lnt: f32, mgate: f32, sky: f32, sfac: f32, beta: f32,
+  kt: u32, capl: f32, klsp: f32, khalf: f32,
 };
 
 @group(0) @binding(0) var<storage, read> src: array<f32>;
@@ -46,6 +47,11 @@ struct QP {
 @group(0) @binding(7) var<storage, read> sd: array<f32>;
 @group(0) @binding(8) var<storage, read_write> aW2: array<atomic<f32>>;
 @group(0) @binding(9) var<storage, read_write> aBad: array<atomic<u32>>;
+@group(0) @binding(10) var<storage, read> ctile: array<f32>;
+@group(0) @binding(11) var<storage, read_write> aWe: array<atomic<f32>>;
+@group(0) @binding(12) var<storage, read_write> aWDe: array<atomic<f32>>;
+@group(0) @binding(13) var<storage, read_write> aCnte: array<atomic<f32>>;
+@group(0) @binding(14) var<storage, read_write> aHits: array<atomic<f32>>;
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -83,7 +89,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (wy <= 0.0) { continue; }
       let idx = u32(gy) * Q.w_out + u32(kx);
       let rr = select(0.5, rmap[(u32(gy) + Q.y_off) * Q.w_out + u32(kx)], Q.has_r > 0.5);
-      let wgt = exp(Q.wa * rr * Q.lnc + (Q.wb * (1.0 - rr) + Q.beta * rr) * Q.lns);
+      var lcg = Q.lnc;
+      if (Q.kt >= 2u) {
+        // 逐瓦片清晰度：**双线性插值**，权重随位置连续变化 → 区域之间没有台阶
+        let fk = f32(Q.kt);
+        let fx = (f32(gx0) + 0.5) * fk / f32(Q.w_src) - 0.5;
+        let fy = (f32(gy0) + 0.5) * fk / f32(Q.h_src) - 0.5;
+        let ix0 = clamp(i32(floor(fx)), 0, i32(Q.kt) - 1);
+        let iy0 = clamp(i32(floor(fy)), 0, i32(Q.kt) - 1);
+        let ix1 = min(ix0 + 1, i32(Q.kt) - 1);
+        let iy1 = min(iy0 + 1, i32(Q.kt) - 1);
+        let tx = clamp(fx - f32(ix0), 0.0, 1.0);
+        let ty = clamp(fy - f32(iy0), 0.0, 1.0);
+        let u = u32(Q.kt);
+        let c00 = ctile[u32(iy0) * u + u32(ix0)];
+        let c10 = ctile[u32(iy0) * u + u32(ix1)];
+        let c01 = ctile[u32(iy1) * u + u32(ix0)];
+        let c11 = ctile[u32(iy1) * u + u32(ix1)];
+        lcg = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+      }
+      // 单帧份额上限：把**总对数权重**截在 ±capl（capl=0 表示不限额）
+      var le = Q.wa * rr * lcg + (Q.wb * (1.0 - rr) + Q.beta * rr) * Q.lns;
+      if (Q.capl > 0.0) { le = clamp(le, -Q.capl, Q.capl); }
+      let wgt = exp(le);
       let w = wgt * wx * wy / (Q.P * Q.P) * exp(Q.lnt);
 
       if (mode == 0) {
@@ -113,6 +141,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         atomicAdd(&aW[idx], w);
         atomicAdd(&aV[idx], w * v);
         atomicAdd(&aW2[idx], w * w);
+        if (Q.klsp > 0.5) { atomicAdd(&aHits[idx], 1.0); }
+        if (Q.klsp > 0.5 && abs(v - mu[idx]) > Q.khalf * sref) {
+          atomicAdd(&aWe[idx], w);
+          atomicAdd(&aWDe[idx], w * v);
+          atomicAdd(&aCnte[idx], 1.0);
+        }
       }
     }
   }
@@ -206,7 +240,8 @@ def _pipes(dev):
 
 def stack_cfa_fatom(fs, C, S, dx, dy, th, kk, plan, A, B, rej_k, rej_gate,
                     R=None, pixfrac=1.0, band_rows=512, T=None, fp=1.0,
-                    log=None, pattern=None, channel=None, beta=None, **kw):
+                    log=None, pattern=None, channel=None, beta=None, Ctiles=None,
+                    cap=None, want_p=False, **kw):
     if not available():
         raise RuntimeError('适配器不支持 shader-float32-atomic')
     dev, queue = G._device_f32()
@@ -250,7 +285,7 @@ def stack_cfa_fatom(fs, C, S, dx, dy, th, kk, plan, A, B, rej_k, rej_gate,
     cov = np.zeros((H, W), np.float32)
     neff = np.zeros((H, W), np.float32)
 
-    p = np.zeros(30, np.float32)
+    p = np.zeros(32, np.float32)
     # 排异的信号比例门（对齐 CPU 的 thr = rej_k·σ + m·(R·信号)）：
     # m 是标量，CPU 从逐帧 dev/sig 的 99 分位再取中位估出来；这里先按经验值，
     # 用 DWT_MGATE 可调（0 = 退回旧的纯 σ 判据）。
@@ -264,10 +299,29 @@ def stack_cfa_fatom(fs, C, S, dx, dy, th, kk, plan, A, B, rej_k, rej_gate,
                        else float(os.environ.get('DWT_DETAIL_SNR', '0') or 0))
     pu = p.view(np.uint32)
     pu[13] = np.uint32(mask2)
+    # 单帧份额上限：cap∈(0,1) 时换算成对数幅度上限 L=ln((n-1)cap/(1-cap))，写进 p[29]
+    try:
+        _cap = float(cap) if cap is not None else 0.0
+    except Exception:
+        _cap = 0.0
+    _nf = int(np.atleast_1d(dx).size)
+    if 0.0 < _cap < 1.0 and _nf > 1:
+        p[29] = np.float32(0.5 * math.log(max((_nf - 1) * _cap / (1.0 - _cap), 1e-9)))
+    else:
+        p[29] = np.float32(0.0)
+    p[30] = np.float32(1.0 if float(os.environ.get('DWT_LSP', '0') or 0) > 0.5 else 0.0)
+    # want_p：逐帧记录着色器实际使用的 2×3 变换 [p0,p1,p2,p3,p4,p5]
+    #   X = p0*(gx+0.5) + p1*(gy+0.5) + p2
+    #   Y = p3*(gx+0.5) + p4*(gy+0.5) + p5
+    # 帧域验证需要它的**逆**（与 drizzle 逐位同源，避免在外层用 dx/dy/th/kk 重算）
+    _pcol = {}
+    p[31] = np.float32(max(1.0, 0.5 * float(rej_k)))
     p[14] = np.float32(P)
     p[17] = np.float32(float(A))
     p[18] = np.float32(float(B))
     p[19] = np.float32(1.0 if R is not None else 0.0)
+    _kt = 0 if Ctiles is None else int(getattr(Ctiles, 'shape', [0, 0])[1] or 0)
+    pu[28] = np.uint32(_kt)   # 必须写 uint32 视图，否则 float32 会写成 8.0 → 位型 0x41000000
 
     pipe, pstat, pfin, pbs = _pipes(dev)
     bgl = pipe.get_bind_group_layout(0)
@@ -281,6 +335,21 @@ def stack_cfa_fatom(fs, C, S, dx, dy, th, kk, plan, A, B, rej_k, rej_gate,
         n_pix = int(bh * W)
         aW, aV, aD, aW2 = sbuf(n_pix), sbuf(n_pix), sbuf(n_pix), sbuf(n_pix)
         aBad = dev.create_buffer(size=8, usage=U.STORAGE | U.COPY_SRC | U.COPY_DST)
+        _lsp_on = float(os.environ.get('DWT_LSP', '0') or 0) > 0.5
+        if _lsp_on:
+            aWe = dev.create_buffer(size=n_pix * 4, usage=U.STORAGE | U.COPY_SRC | U.COPY_DST)
+            aWDe = dev.create_buffer(size=n_pix * 4, usage=U.STORAGE | U.COPY_SRC | U.COPY_DST)
+            aCnte = dev.create_buffer(size=n_pix * 4, usage=U.STORAGE | U.COPY_SRC | U.COPY_DST)
+            aHits = dev.create_buffer(size=n_pix * 4, usage=U.STORAGE | U.COPY_SRC | U.COPY_DST)
+            queue.write_buffer(aHits, 0, np.zeros(n_pix, np.float32).tobytes())
+            queue.write_buffer(aWe, 0, np.zeros(n_pix, np.float32).tobytes())
+            queue.write_buffer(aWDe, 0, np.zeros(n_pix, np.float32).tobytes())
+            queue.write_buffer(aCnte, 0, np.zeros(n_pix, np.float32).tobytes())
+        else:
+            aWe = dev.create_buffer(size=4, usage=U.STORAGE | U.COPY_SRC | U.COPY_DST)
+            aWDe = dev.create_buffer(size=4, usage=U.STORAGE | U.COPY_SRC | U.COPY_DST)
+            aCnte = dev.create_buffer(size=4, usage=U.STORAGE | U.COPY_SRC | U.COPY_DST)
+            aHits = dev.create_buffer(size=4, usage=U.STORAGE | U.COPY_SRC | U.COPY_DST)
         bMu, bSd = sbuf(n_pix), sbuf(n_pix)
         oOut, oCov, oNef = sbuf(n_pix), sbuf(n_pix), sbuf(n_pix)
 
@@ -367,6 +436,9 @@ def stack_cfa_fatom(fs, C, S, dx, dy, th, kk, plan, A, B, rej_k, rej_gate,
             bR = sbuf(4)
             queue.write_buffer(bR, 0, np.zeros(4, np.float32).tobytes())
             rsz = 16
+        _ctn = max(1, (int(Ctiles.shape[1]) ** 2) if (Ctiles is not None and _kt >= 2) else 1)
+        bCt = sbuf(_ctn)
+        queue.write_buffer(bCt, 0, np.zeros(_ctn, np.float32).tobytes())
 
         # 环形模式下源缓冲只能容纳 1~2 帧，任何一趟要读 src 的 pass 都必须
         # 重新把逐帧数据传进来（否则那一趟只看到最后两帧，成品会周期性重复）。
@@ -407,11 +479,18 @@ def stack_cfa_fatom(fs, C, S, dx, dy, th, kk, plan, A, B, rej_k, rej_gate,
                 p[3] = np.float32(s_grid * ks * stn)
                 p[4] = np.float32(s_grid * ks * ct)
                 p[5] = np.float32(s_grid * -float(dy[j]) + oy)
+                if want_p:
+                    _pcol[int(j)] = (float(p[0]), float(p[1]), float(p[2]),
+                                     float(p[3]), float(p[4]), float(p[5]))
                 pu[22] = np.uint32(0 if _ring else k * plane)
                 if C is not None:
                     p[15] = np.float32(np.log(max(float(C[int(j)]), 1e-6)))
                 if S is not None:
                     p[16] = np.float32(np.log(max(float(S[int(j)]), 1e-6)))
+                if _kt >= 2:
+                    _ct = np.log(np.maximum(
+                        np.asarray(Ctiles[int(j)], np.float32).ravel(), 1e-6)).astype(np.float32)
+                    queue.write_buffer(bCt, 0, _ct.tobytes())
                 tv = float(T[int(j)]) if T is not None else 1.0
                 p[23] = np.float32(float(fp) * float(np.log(max(tv, 1e-6))))
                 bQk = dev.create_buffer(size=128, usage=U.UNIFORM | U.COPY_DST)
@@ -434,6 +513,11 @@ def stack_cfa_fatom(fs, C, S, dx, dy, th, kk, plan, A, B, rej_k, rej_gate,
                     {'binding': 7, 'resource': {'buffer': bSd, 'offset': 0, 'size': n_pix * 4}},
                     {'binding': 8, 'resource': {'buffer': aW2, 'offset': 0, 'size': n_pix * 4}},
                     {'binding': 9, 'resource': {'buffer': aBad, 'offset': 0, 'size': 8}},
+                    {'binding': 10, 'resource': {'buffer': bCt, 'offset': 0, 'size': _ctn * 4}},
+                    {'binding': 11, 'resource': {'buffer': aWe, 'offset': 0, 'size': (n_pix * 4 if _lsp_on else 4)}},
+                    {'binding': 12, 'resource': {'buffer': aWDe, 'offset': 0, 'size': (n_pix * 4 if _lsp_on else 4)}},
+                    {'binding': 13, 'resource': {'buffer': aCnte, 'offset': 0, 'size': (n_pix * 4 if _lsp_on else 4)}},
+                    {'binding': 14, 'resource': {'buffer': aHits, 'offset': 0, 'size': (n_pix * 4 if _lsp_on else 4)}},
                 ])
                 cp.set_pipeline(pipe)
                 cp.set_bind_group(0, bg)
@@ -518,7 +602,7 @@ def stack_cfa_fatom(fs, C, S, dx, dy, th, kk, plan, A, B, rej_k, rej_gate,
         _dbg_stage('mean_pass')
         mean_pass()       # μ
         _dbg_stage('scatter1')
-        scatter(1, 0.0)                     # Σw|v−μ0|
+        scatter(1, 0.0)                     # Σw|v-μ0|
         _dbg_stage('block_scale')
         block_scale(k_clip=3.0, scale=1.15)  # 粗尺度 s0（写回 sd，作为 mode4/3 的截尾半径）
         # ---- 稳健锚点：迭代截尾均值，逼近 CPU 的逐像素中位数 ----
@@ -534,7 +618,7 @@ def stack_cfa_fatom(fs, C, S, dx, dy, th, kk, plan, A, B, rej_k, rej_gate,
                 log('[wgpu] 帧放不进显存（环形缓冲）：跳过锚点迭代，'
                     'scatter 由 6 遍降为 3 遍')
             queue.write_buffer(aD, 0, np.zeros(n_pix, np.float32).tobytes())
-            scatter(1, 0.0)                 # Σw|v−μ0|
+            scatter(1, 0.0)                 # Σw|v-μ0|
             block_scale(k_clip=1.0, scale=1.15)
         else:
             for _k_it in (1, 2):
@@ -543,7 +627,7 @@ def stack_cfa_fatom(fs, C, S, dx, dy, th, kk, plan, A, B, rej_k, rej_gate,
                 scatter(4, 0.0)                 # Σw·clip(v, μ±3s)
                 mean_pass()                     # 写回新的 μ
             queue.write_buffer(aD, 0, np.zeros(n_pix, np.float32).tobytes())
-            scatter(1, 0.0)                     # Σw|v−μ_robust|
+            scatter(1, 0.0)                     # Σw|v-μ_robust|
             block_scale(k_clip=1.0, scale=1.15)  # 最终 winsor 尺度
 
         queue.write_buffer(aW, 0, np.zeros(n_pix, np.float32).tobytes())
@@ -600,5 +684,16 @@ def stack_cfa_fatom(fs, C, S, dx, dy, th, kk, plan, A, B, rej_k, rej_gate,
     _rate = (100.0 * _bad / _tot) if _tot else 0.0
     if log:
         log('[wgpu] 剔除率 %.3f%%（%d / %d 个 tap）' % (_rate, _bad, _tot))
-    return {'stack': stack, 'cov': cov, 'neff': neff, 'rej_rate': float(_rate) / 100.0,   # 接口约定是 0~1 小数，日志里才是百分数
-            'wmax': float(cov.max()) if cov.size else 0.0}
+    _lsp_out = None
+    if float(os.environ.get('DWT_LSP', '0') or 0) > 0.5:
+        try:
+            np.save(str(os.environ.get('DWT_LSP_DUMP', '')) or 'H:/Temp/cnte.npy', np.frombuffer(queue.read_buffer(aCnte), np.float32).copy()) if os.environ.get('DWT_LSP_DUMP') else None
+        except Exception:
+            pass
+        _lsp_out = {'we': np.frombuffer(queue.read_buffer(aWe), np.float32).copy(),
+                    'wde': np.frombuffer(queue.read_buffer(aWDe), np.float32).copy(),
+                    'cnte': np.frombuffer(queue.read_buffer(aCnte), np.float32).copy(),
+                    'hits': np.frombuffer(queue.read_buffer(aHits), np.float32).copy()}
+    return {'lsp': _lsp_out, 'stack': stack, 'cov': cov, 'neff': neff, 'rej_rate': float(_rate) / 100.0,   # 接口约定是 0~1 小数，日志里才是百分数
+            'wmax': float(cov.max()) if cov.size else 0.0,
+            'p': (_pcol if want_p else None)}

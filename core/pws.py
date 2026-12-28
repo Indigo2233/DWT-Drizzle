@@ -3,7 +3,7 @@
 实现《分区权重叠加法的原理与实现》所述算法。三类权重经一个连续分区场融合为
 逐像素权重，再做唯一一次加权平均（式 6、式 7）：
 
-    W[i,r] = C_i^(A·R_r) · S_i^(B·(1−R_r))         再逐像素归一 mean_i(W) = 1
+    W[i,r] = C_i^(A·R_r) · S_i^(B·(1-R_r))         再逐像素归一 mean_i(W) = 1
 
     C_i  帧清晰度权重（帧级标量）  = FWHM_中位 / FWHM_i        越大越锐   式(4)
     S_i  帧信噪比权重（帧级标量）  = σ_中位 / σ_i               越大越干净 式(5)
@@ -68,7 +68,6 @@ for _p in (str(ROOT), str(_HERE)):
 from DWT_DetailCore import EXPTIME_REF, read_frame                      # noqa: E402
 from pws_params import PARAMS, PwsParams, cli_flag                      # noqa: E402
 import bggrad
-import xnml
 import cropcover                                                          # noqa: E402
 try:                                                                   # noqa: E402
     import matchref
@@ -94,7 +93,7 @@ ENV_EPS = 16.0       # 分母噪声项（以 σ 为单位）：压住空白天�
                      #   12 组 568 帧全量标定：ε 由 8 增至 16，星点尾部余晖收紧
                      #   0.6%~36%（11/12 组），星核半径与天空噪声不变；再增至 24 收益
                      #   进入测量噪声带，故取 16。
-ENV_P = 1.0          # 形状幂；E 已是 exp(−2r/σ) 量级，1.0 即够，>1 收得更紧
+ENV_P = 1.0          # 形状幂；E 已是 exp(-2r/σ) 量级，1.0 即够，>1 收得更紧
 STAR_GROW = 0.0      # 星点锐帧区外扩（×σ_psf）：最亮星的外扩量，按星点亮度自适应，
                      #   暗星拿 STAR_GROW_FLOOR 的保底、亮星扩满。0 = 关闭（原行为）。
 STAR_GROW_LO_SNR = 20.0    # 自适应外扩的下端：局部峰值 < 该倍数×天空σ → 只拿保底量
@@ -105,15 +104,16 @@ STAR_GROW_FLOOR = 0.5      # 保底系数：拖线长度由风决定、与星点
 TRAIL_AP = 3.7             # 测拖线用的二阶矩口径 = 该倍数 × σ_psf（≈99.9% 的高斯能量）
 TRAIL_QUANTILE = 90.0      # 自动外扩取"逐帧拖线长度"的该百分位：瞄准最糊的那几帧
                            #   （漏进星点分区的正是它们；取中位会被大量好帧稀释）
-R_FLOOR = 0.0        # R 的全局下限：R_eff = R_FLOOR + (1−R_FLOOR)·R
+R_FLOOR = 0.0        # R 的全局下限：R_eff = R_FLOOR + (1-R_FLOOR)·R
 _RDEC = max(1, int(__import__('os').environ.get('DWT_RDEC', '2') or 2))  # R 场降采样倍率（1=全分辨率，2≈4× 提速）
                      #   用于抑制星周亮度平台（"亮—暗—亮"伪影环）。环的幅度取决于
                      #   两区有效 PSF 之差：加全局下限使空白天区也保留部分清晰度偏好，
                      #   糊帧在全图被压低 → 两区 PSF 差缩小 → 环变浅。代价是空白天区
                      #   等效帧数下降（信噪比）。0 = 关闭（朦胧区严格吃满信噪比）。
 R_WIN_MULT = 2.0     # 结构 RMS 的空间窗 = 该倍数 × σ_psf（过大将摊薄点源能量）
-REJ_K = 3.5          # 逐像素排异：|偏差| > κ·1.4826·MAD + m·R·(a_r−天空) 即剔除（a_r = 跨帧中位比较基准）。
+REJ_K = 3.5          # 逐像素排异：|偏差| > κ·1.4826·MAD + m·R·(a_r-天空) 即剔除（a_r = 跨帧中位比较基准）。
                      #   κ 以 σ 为单位（1.4826·MAD = σ 估计）；2 更严，1 会成批误排噪声尾
+_lsp_half = 0.5
 REJ_MAX_FRAC = 1 / 3  # 剔除比例上限：超额被剔帧数 > 该比例 × 总帧数 → 判为共有结构而非
                       #   孤立离群，该像素不排异
 FLUX_R = 7.0         # 测吞吐的定孔径半径（原生像素）
@@ -122,14 +122,14 @@ N_STAR = 120         # 固定星表星数（测 C_i 用；中位数在 100 颗�
 REF_SHARP_N = max(1, int(__import__('os').environ.get('DWT_REF_K', '8') or 8))
                     # 参考像 = 最锐的这么多帧的等权中位（默认 k=8，DWT_REF_K 可覆盖）
 
-# 各阶段的并行进程上限（实际进程数还受"核数−1"与内存预算约束，见 plan_workers）
+# 各阶段的并行进程上限（实际进程数还受"核数-1"与内存预算约束，见 plan_workers）
 #   叠加：每进程持一条条带的临时量，内存随进程数倍增 → 上限保守
 #   读帧：受磁盘带宽约束，多开无益
 #   测星点：每帧仅取星点小窗（约 0.5 MiB），几乎不占内存 → 上限可放宽到核数量级
 CAP_WORKERS = 8
 CAP_FWHM = 12
 #   叠加（drizzle 分带）：内存带宽受限，实测 4/6/8/10 进程为 25.7/23.8/24.8/24.4s
-#   （M81 40 帧 1600² ×2，6 核以上机器），6 最划算；仍受"核数−2"约束
+#   （M81 40 帧 1600² ×2，6 核以上机器），6 最划算；仍受"核数-2"约束
 class _Skip(Exception):
     """内部信号：该 GPU 路径按配置跳过，不是失败，不写日志。"""
 
@@ -671,7 +671,7 @@ class FrameSet:
 
     天空加性平移（off_i）统一在**读出时减**，两种后端一致：
                memmap = 盘上即"曝光归一后"，off_i 读出时减。
-               两种后端给出的数值逐位一致：都只做 D − 常数。
+               两种后端给出的数值逐位一致：都只做 D - 常数。
     """
 
     def __init__(self, n: int, shape: Tuple[int, int], resident: bool,
@@ -857,7 +857,7 @@ def prepare_frames(frames: List[Path], label: str, crop: int,
                    limit: Optional[int] = None, frames_dir: str = '',
                    mem_frac: float = 0.55, keep_frames: bool = False,
                    bgdeg: int = 0, bg_r: int = 0, star_n: int = 0,
-                   bg_tiles: int = 0, ln_xnml: int = 0) -> FrameSet:
+                   ) -> FrameSet:
     """读帧 → 裁剪 → float32 → **曝光归一**（×EXPTIME_REF/t_i），
     同时逐帧量天空中位与噪声尺度；按内存预算自动决定驻留还是落 memmap。
 
@@ -963,7 +963,7 @@ def prepare_frames(frames: List[Path], label: str, crop: int,
     _ln_bad = [0]
     _ln_miss = [0]
     try:
-        if nw > 1 and not int(ln_xnml or 0):
+        if nw > 1:
             fs.metas = [None] * n
             fs.names = [Path(str(f)).name for f in files]
             ex = ProcessPoolExecutor(max_workers=nw, initializer=ini_rw,
@@ -1002,7 +1002,7 @@ def prepare_frames(frames: List[Path], label: str, crop: int,
                     d = _cfa.plane(d, _CFA['pattern'], _CFA['ch'])
                 if _ROWFPN:
                     _strip_rowfpn(d)
-                if int(ln_xnml or 0):
+                if False:  # [removed]
                     _xn = xnml.sibling_path(str(f))
                     if os.path.exists(_xn):
                         _fld = xnml.load_fields(_xn)
@@ -1046,7 +1046,7 @@ def prepare_frames(frames: List[Path], label: str, crop: int,
         fs.close(keep=keep_frames)
         raise
 
-    if int(ln_xnml or 0):
+    if False:  # [removed]
         log(f'[LN] WBPP 本地归一化：已应用 {_ln_ok[0]} 帧（乘 Scale + 加 ZeroOffset，'
             f'网格双线性插值），缺 .xnml {_ln_miss[0]} 帧，解析失败 {_ln_bad[0]} 帧')
         if _ln_ok[0] == 0:
@@ -1077,7 +1077,7 @@ def prepare_frames(frames: List[Path], label: str, crop: int,
         else:
             log('[背景] 梯度拟合不可用（块数不足），按不校正处理')
     # ---- 实测块中位背景场（--bg-tiles 1）：比多项式更贴不规则梯度 ----
-    if int(bg_tiles or 0) and bg_grids is not None:
+    if False:  # [removed]
         try:
             from scipy.ndimage import gaussian_filter as _gf
             _G = [g for g in bg_grids if g is not None]
@@ -1222,13 +1222,14 @@ def measure_fwhm_each(img: np.ndarray, stars: List[Tuple[int, int]],
 
 def measure_fwhm_frame(mm: np.ndarray, i: int, off: np.ndarray,
                        stars: List[Tuple[int, int]], fwhm_guess: float = 6.0,
-                       half: int = 16, fit_shape: int = 29, with_flux: bool = False):
+                       half: int = 16, fit_shape: int = 29, with_flux: bool = False,
+                       search: int = 0):
     """从帧后端（memmap）直接取星点小窗量 FWHM 中位 —— **不物化整帧**
 
-    一帧 244 MiB，而 120 颗星的小窗合起来才 ~0.5 MiB。先 mm[i] − off 物化整帧
+    一帧 244 MiB，而 120 颗星的小窗合起来才 ~0.5 MiB。先 mm[i] - off 物化整帧
               再切片，等于为了 0.5 MiB 去读写 244 MiB（memmap 后端就是每帧从盘上
               重读 244 MiB）；直接取小窗后这一步几乎免费。
-    数值与 measure_fwhm(mm[i] − off, stars) 等价：两种写法都是"先做一次 float32
+    数值与 measure_fwhm(mm[i] - off, stars) 等价：两种写法都是"先做一次 float32
               减常数、再取同一片"，逐元素减法与切片顺序无关。
     """
     offi = np.float32(off[i])
@@ -1237,7 +1238,22 @@ def measure_fwhm_frame(mm: np.ndarray, i: int, off: np.ndarray,
     def kut(xi: int, yi: int):
         if xi - half < 0 or yi - half < 0 or xi + half >= w or yi + half >= h:
             return None
-        return mm[i, yi - half:yi + half + 1, xi - half:xi + half + 1] - offi
+        # 逐帧重定心：帧间抖动会把星点挪出 seed 坐标，直接按 seed 坐标切窗会让
+        # 拟合吃到背景/星点边缘（实测同一批星在不同帧给出 8.4px 与 3.2px 的假值）。
+        # 在 ±search 内找最亮像元再把窗口居中到它；搜不到就退回原坐标。
+        cx, cy = xi, yi
+        if search > 0:
+            x0, x1 = max(0, xi - half - search), min(w, xi + half + search + 1)
+            y0, y1 = max(0, yi - half - search), min(h, yi + half + search + 1)
+            big = mm[i, y0:y1, x0:x1] - offi
+            if big.size:
+                k = int(np.argmax(big))
+                cy = y0 + k // big.shape[1]
+                cx = x0 + k % big.shape[1]
+                if (cx - half < 0 or cy - half < 0
+                        or cx + half >= w or cy + half >= h):
+                    cx, cy = xi, yi
+        return mm[i, cy - half:cy + half + 1, cx - half:cx + half + 1] - offi
 
     if with_flux:
         v, fl = _fwhm_each(kut, stars, fwhm_guess, half, fit_shape, with_flux=True)
@@ -1259,8 +1275,8 @@ def measure_flux_frame(mm, i, off, stars, th=0.0, kk=1.0, dx=0.0, dy=0.0,
     """在**本帧**的位置上测星点流量（定孔径、环带平面扣背景）。
 
     (x, y) 是 seed 帧的星表坐标，本帧里同一颗星在
-        X = kk*(cosθ·x − sinθ·y) − dx    Y = kk*(sinθ·x + cosθ·y) − dy
-    （与 drizzle 里 X = k·R·x + u、u = −dx 的约定一致）。
+        X = kk*(cosθ·x - sinθ·y) - dx    Y = kk*(sinθ·x + cosθ·y) - dy
+    （与 drizzle 里 X = k·R·x + u、u = -dx 的约定一致）。
     """
     rad = FLUX_R if r is None else float(r)
     _n, h, w = mm.shape
@@ -1282,8 +1298,8 @@ def measure_flux_frame(mm, i, off, stars, th=0.0, kk=1.0, dx=0.0, dy=0.0,
     inv = 1.0 / float(kk) if float(kk) else 1.0
     out = np.full(len(stars), np.nan, np.float64)
     for j, (x, y) in enumerate(stars):
-        # 星表在 seed(=参考) 帧上；本帧里那颗星在 (1/k)·R(−θ)·(q + d)，
-        # d 即 measure_shifts 给的 dx/dy（X = k·R·x − d 的逆）。
+        # 星表在 seed(=参考) 帧上；本帧里那颗星在 (1/k)·R(-θ)·(q + d)，
+        # d 即 measure_shifts 给的 dx/dy（X = k·R·x - d 的逆）。
         qx, qy = x + float(dx), y + float(dy)
         X = inv * (c * qx + s * qy)
         Y = inv * (-s * qx + c * qy)
@@ -1330,6 +1346,72 @@ def _task_flux(job):
     fl = measure_flux_frame(_MEM['mm'], i, _MEM['off'], stars, th=th, kk=kk,
                             dx=dx, dy=dy)
     return int(i), fl
+
+def trail_pixels(frame: np.ndarray, ds: int = 2, sigma: float = 6.0,
+                 min_len: float = 400.0, box_r: int = 4):
+    """数一帧里「长直线结构」（卫星 / 流星 / 飞机拖尾）的像素，一遍扫完。
+
+    步骤（无迭代，比 RANSAC 更省时）：
+      1. 1/ds 降采样 → 均值盒滤波高通（累积和实现，O(N)）；
+      2. MAD 定噪声 σ，按 sigma·σ 二值化；
+      3. 8 邻域连通域，逐个算二阶矩：长轴 3.5·√λmax ≥ min_len、长短轴比
+         ≥ 6·ds、填充率 ≤ 0.45 判为拖尾。
+
+    星点核是圆的（长短轴比 ≈ 1）、星云团块填充率高，都过不了这几条；
+    只有细长直线结构会命中。返回 ``(覆盖像素数, 最长拖尾长度 px)``，
+    干净帧返回 ``(0, 0.0)``。
+    """
+    a = np.asarray(frame, np.float32)
+    if a.ndim != 2 or min(a.shape) < 64:
+        return 0, 0.0
+    ds = max(1, int(ds))
+    sub = a[::ds, ::ds]
+    # 均值盒滤波高通：拖尾是一条横贯上千像素的直线，大尺度上是"背景"，
+    # 高通后它整条留下，星点只留下核心，星云留下的团块填充率高。
+    r = max(1, int(box_r))
+    k = 2 * r + 1
+    ap = np.pad(np.asarray(sub, np.float64), r, mode='edge')
+    cs = np.cumsum(np.cumsum(np.pad(ap, ((1, 0), (1, 0))), 0), 1)
+    hh, ww = sub.shape
+    bg = (cs[k:k + hh, k:k + ww] - cs[0:hh, k:k + ww]
+          - cs[k:k + hh, 0:ww] + cs[0:hh, 0:ww]) / float(k * k)
+    d = sub - bg
+    s = 1.4826 * float(np.median(np.abs(d - np.median(d))))
+    if not np.isfinite(s) or s <= 0:
+        return 0, 0.0
+    m = d > float(sigma) * s
+    if not bool(m.any()):
+        return 0, 0.0
+    lab, nl = ndimage.label(m, structure=np.ones((3, 3), int))
+    if nl < 1:
+        return 0, 0.0
+    objs = ndimage.find_objects(lab)
+    tot, longest = 0, 0.0
+    _min_bbox = max(8, int(min_len / ds / 2))
+    for kk in range(1, nl + 1):
+        sl = objs[kk - 1]
+        if sl is None:
+            continue
+        h_ = sl[0].stop - sl[0].start
+        w_ = sl[1].stop - sl[1].start
+        if max(h_, w_) < _min_bbox:
+            continue
+        ys, xs = np.nonzero(lab[sl] == kk)
+        if len(xs) < 24:
+            continue
+        cxx = np.cov(np.vstack([xs.astype(np.float64), ys.astype(np.float64)]))
+        ev = np.linalg.eigvalsh(cxx)
+        if ev[1] <= 0.0:
+            continue
+        el = float(np.sqrt(ev[1] / max(ev[0], 1e-9)))          # 长短轴比
+        ln = 3.5 * float(np.sqrt(ev[1])) * ds                  # 全长 ≈ 3.5σ 长轴
+        fill = len(xs) / float(max(1, (xs.max() - xs.min() + 1)
+                                   * (ys.max() - ys.min() + 1)))
+        if el >= 6.0 * ds and ln >= float(min_len) and fill <= 0.45:
+            tot += len(xs) * ds * ds
+            longest = max(longest, ln)
+    return int(tot), float(longest)
+
 
 def measure_fwhm(img: np.ndarray, stars: List[Tuple[int, int]],
                  fwhm_guess: float = 6.0, half: int = 16,
@@ -1390,7 +1472,7 @@ def _trail_each(kut, stars: List[Tuple[int, int]], r_ap: float, half: int):
     再配合参考帧（最锐帧）的 λ1 就能反推拖线本身的长度。
 
     口径固定为 TRAIL_AP×σ_psf：逐帧用同一个口径，跨帧的 λ1 才可比。
-    方向用 (mx−my, 2·mxy) 的矢量和——它就是 2×PA 的方向，避免角度折叠。
+    方向用 (mx-my, 2·mxy) 的矢量和——它就是 2×PA 的方向，避免角度折叠。
     """
     yy, xx = np.mgrid[-half:half + 1, -half:half + 1]
     rr = np.hypot(xx, yy)
@@ -1461,7 +1543,7 @@ def _r_envelope(sref: np.ndarray, sigma_psf: float, env_win_mult: float = 2.0,
                 env_eps: float = 3.0, env_p: float = 1.0,
                 r_blur: float = 0.0, r_mode: str = 'max',
                 r_win: float = 0.0, r_k: float = 3.0) -> np.ndarray:
-    """R = **亮度归一包络**：E = (I−sky) / local_max(I−sky, 窗≈4σ_psf)
+    """R = **亮度归一包络**：E = (I-sky) / local_max(I-sky, 窗≈4σ_psf)
 
     包络规格由以下约束唯一确定 —— **R 必须在 ≲4σ_psf 内从 1 落到 0**：
         · 无亮度平台：过渡落在 2~4σ_psf 内则平台降幅回到基线，落到 5σ_psf 外就出现平台
@@ -1471,11 +1553,11 @@ def _r_envelope(sref: np.ndarray, sigma_psf: float, env_win_mult: float = 2.0,
       同一个阈值在不同目标上落到的 σ_psf 倍数会漂 → 换目标就得重标定，甚至锐化整个失效。
 
     E 的关键性质：对高斯星点，窗内极大就是峰值 I0，于是
-        E(r) = I(r)/I0 = exp(−r²/2σ²)（r 小于半个窗时）
-        更一般地 E(r) = I(r)/I(max(0, r−2σ)) = exp(−2r/σ + 2)
+        E(r) = I(r)/I0 = exp(-r²/2σ²)（r 小于半个窗时）
+        更一般地 E(r) = I(r)/I(max(0, r-2σ)) = exp(-2r/σ + 2)
       **只含 r/σ_psf，与峰值亮度无关** → 亮星暗星得到同一条径向曲线 → 换目标不漂。
       数值上：核心 1.0、2σ_psf 处 0.135、3σ_psf 处 0.011 → 过渡在 3σ_psf 内完成 ✓
-      空白天区：I−sky ≈ 噪声，local_max ≈ 3~4σ 的噪声极大 → E ≈ 0.2~0.3，
+      空白天区：I-sky ≈ 噪声，local_max ≈ 3~4σ 的噪声极大 → E ≈ 0.2~0.3，
         再被 env_eps·σ 项压到接近 0 → 朦胧区严格吃满信噪比 ✓
       平滑亮星云：local_max ≈ 自身 → E ≈ 1 → 该区退化为"全局清晰度加权"（经典做法）。
         这不是缺陷：那里 R 空间上近乎常数 → 无 λ' → 不产生平台/环，代价只是 N_eff。
@@ -1499,7 +1581,7 @@ def _r_envelope(sref: np.ndarray, sigma_psf: float, env_win_mult: float = 2.0,
             _E = np.power(_E, float(env_p))
         return _E, _loc, max(sig, 1e-30)
     if str(r_mode).lower() == 'ctn':
-        # 对比度-噪声（绝对判据）：R = clip((bp − 0.8σ) / ((k−0.8)σ), 0, 1)
+        # 对比度-噪声（绝对判据）：R = clip((bp - 0.8σ) / ((k-0.8)σ), 0, 1)
         # bp 为 r_win 窗的带通（局部均值扣除）；σ 是 bp 的全图稳健噪声。
         # 与 max/band 的区别：不再用"窗内极大"归一 ⇒ 暗弱纤维不会被旁边的星峰压成 0；
         # k 以"局部噪声倍数"给出，是跨目标可迁移的无量纲判据。
@@ -1542,7 +1624,7 @@ def _grow_support(R: np.ndarray, radius_px: float) -> np.ndarray:
     """把 R 的支撑沿径向向外平移 radius_px（形态学膨胀 + 高斯羽化）
 
     为什么是"平移"而不是"整体抬升"：R 的等值线（尤其是 0.5）当前贴在参考
-    星点上；对高斯星点，用半宽 h 的极大值滤波后 R_new(r) = R(r−h)，0.5 等值线
+    星点上；对高斯星点，用半宽 h 的极大值滤波后 R_new(r) = R(r-h)，0.5 等值线
     正好外移 h 像素，且径向曲线形状不变（不会把整片天空一起抬高）。
     h 之外立刻回到原值，故空白天区的信噪比不受影响；边界再用 σ=h/2 的高斯
     羽化，避免方形膨胀在过渡带留下台阶（星周「亮—暗—亮」环的来源之一）。
@@ -1566,9 +1648,9 @@ def _grow_support_adaptive(R: np.ndarray, grow_px: float, peak: np.ndarray,
     就是 g=3~4 时看到的星周低信噪/发暗区。物理上需要的只是：**把过渡圈推到
     "这颗星自己已经暗到看不见"的半径**，而那个半径随亮度增大。
 
-    映射：t = clip( (log10(峰高/天空σ) − log10(LO)) / (log10(HI) − log10(LO)), 0, 1 )
+    映射：t = clip( (log10(峰高/天空σ) - log10(LO)) / (log10(HI) - log10(LO)), 0, 1 )
         峰值 <LO(=20σ) → t=0；峰值 ≥HI(=1000σ) → t=1。
-        外扩量 h = grow_px · (FLOOR + (1−FLOOR)·t)：
+        外扩量 h = grow_px · (FLOOR + (1-FLOOR)·t)：
           · FLOOR 这部分是**保底**。拖线长度由风（赤道仪抖动）决定、与星点亮度无关，
             所以每颗星都要拿到足以盖住自身拖线的那部分；纯按亮度归零时实测中等亮星
             的伸长率从 0.10 退回 0.15，等于白做。
@@ -1733,7 +1815,7 @@ def build_r_field(sref: np.ndarray, sigma_psf: float,
         grow_mean = float(t[sub][core].mean()) * grow_px if bool(core.any()) else 0.0
         del loc
 
-    # 全局下限：R_eff = floor + (1−floor)·R。见 R_FLOOR 常量处的推导依据。
+    # 全局下限：R_eff = floor + (1-floor)·R。见 R_FLOOR 常量处的推导依据。
     if r_floor and r_floor > 0:
         f = min(float(r_floor), 0.95)
         R = f + (1.0 - f) * R
@@ -1760,12 +1842,12 @@ def build_r_field(sref: np.ndarray, sigma_psf: float,
 
 def strip_weights(C: np.ndarray, S: np.ndarray, R: np.ndarray,
                   A: float, B: float, T=None, fp: float = 0.0,
-                  beta: float = 0.0) -> np.ndarray:
-    """W[i,r] = C_i^(A·R_r) · S_i^(B·(1−R_r))，并逐像素归一使 mean_i(W) = 1
+                  beta: float = 0.0, cap: float = 0.0) -> np.ndarray:
+    """W[i,r] = C_i^(A·R_r) · S_i^(B·(1-R_r))，并逐像素归一使 mean_i(W) = 1
 
     融合式的形状选择依据（式 6、式 7）：
         · 幂律乘法 → 两端行为干净可解释：R=1 只看清晰度，R=0 只看信噪比
-        · 指数上线性插值（A·R 与 B·(1−R)）→ R 连续变化时 W 连续变化，无台阶、无拼接痕迹
+        · 指数上线性插值（A·R 与 B·(1-R)）→ R 连续变化时 W 连续变化，无台阶、无拼接痕迹
         · B=2 不是调出来的：加权平均方差最小 ⇔ W ∝ 1/σ² ⇔ S²（S = σ_中位/σ_i）
         · A 是唯一需要标定的数：它决定"细节区愿意用多少信噪比换解析力"
     逐像素归一 mean_i(W)=1 保证加权平均不改变总曝光量（成品背景水平与
@@ -1792,23 +1874,36 @@ def strip_weights(C: np.ndarray, S: np.ndarray, R: np.ndarray,
     # 帧质量相近时，逐帧权重估计本身带噪声，过度加权会降低有效帧数、反而抬高噪声；
     # 把它做成可调量，才谈得上"用多少权重"的实验，而不是写死。
     _gr = float(os.environ.get('DWT_WGAMMA', '') or 1.0)
-    W = np.exp(_gr * (a * lc + b * ls + fp * lt))
+    # 单帧份额上限：细节区的 C^A 会让某一帧独占绝大部分权重，此时该帧的
+    # 缺陷（卫星线/宇宙线）不是"少数派"而是"多数派"，逐像素排异按定义抓不到。
+    # 做法：把**总对数权重** ln(W) 截到 ±L，使最大/最小权重比 ≤ ((n-1)·cap/(1-cap))，
+    # 从而任一帧的份额 ≤ cap（只截 A·lnC 不够：S/T 仍能把份额推上去）。
+    # 注意 L 取**一半**的对数比：实测权重比 ≤ e^(2L)，故 2L = ln((n-1)cap/(1-cap))。
+    # cap=0 关闭（保持旧行为）。
+    _alc = a * lc
+    _lw = _gr * (_alc + b * ls + fp * lt)
+    if cap and 0.0 < cap < 1.0 and n > 1:
+        _L = 0.5 * float(np.log(max((n - 1) * cap / (1.0 - cap), 1e-9)))
+        _lw = np.clip(_lw, -_L, _L)
+    W = np.exp(_lw)
     W /= np.maximum(W.mean(axis=0), 1e-30)[None]
     return W.astype(np.float32)
 
 
 def stack_strip(D: np.ndarray, W: np.ndarray, R: Optional[np.ndarray] = None,
                 sky: float = 0.0, rej_k: float = REJ_K,
-                rej_max_frac: float = REJ_MAX_FRAC
+                rej_max_frac: float = REJ_MAX_FRAC,
+                frame_sig: Optional[np.ndarray] = None,
+                lsp_acc: Optional[dict] = None
                 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """排异 + 唯一一次加权平均：S = Σ W·D / Σ W
 
     核心思想：**豁免余量不靠任何经验常数或代理量，而是逐条带从数据里测出"真实分歧的上界"**：
-        m = median_i  P99_{R>0.5 像素}( |D_i−a_r| / (a_r−sky) )
+        m = median_i  P99_{R>0.5 像素}( |D_i-a_r| / (a_r-sky) )
     即每帧在细节像素上"偏差/信号"的 P99（伪迹只占极少数像素，动不了 P99），再跨帧取
     中位数（个别帧上的伪迹/坏像素动不了中位数）。m 即该条带由数据给出的真实视宁度分歧上界
     ——天然包含视场梯度、混星、PSF 形状误差等一切真实效应，换数据自动跟随，零移植成本。
-        阈值(r) = κ·1.4826·MAD(跨帧|偏差|) + m·R_r·(a_r−sky)     （a_r = 跨帧中位比较基准）
+        阈值(r) = κ·1.4826·MAD(跨帧|偏差|) + m·R_r·(a_r-sky)     （a_r = 跨帧中位比较基准）
         · 天空/朦胧区 R≈0 → 纯 κσ clipping（κ 以 σ 为单位，MAD·1.4826=σ 估计）；
           中位数基准对多帧伪迹汇合免疫（个别帧污染一处不拉走基准）。
         · 细节区：偏差 ≤ m·信号 的是真实分歧（按构造豁免，星点零损伤）；
@@ -1823,6 +1918,11 @@ def stack_strip(D: np.ndarray, W: np.ndarray, R: Optional[np.ndarray] = None,
     if rej_k > 0:
         anchor = np.median(D, axis=0)
         dev = np.abs(D - anchor[None])
+        if frame_sig is not None:
+            # 月光/薄云下帧间噪声可差 5 倍：把偏差换算到「各帧自己的 σ 单位」再判，
+            # 否则 MAD 会被噪声大的帧撑大、干净的帧被误剔（这也是 moon 数据剔除率高的一因）
+            _s = np.maximum(np.asarray(frame_sig, np.float32).reshape(n, 1, 1), 1e-12)
+            dev = dev / _s
         mad = 1.4826 * np.median(dev, axis=0).astype(np.float32)
         if R is None:
             thr = rej_k * mad
@@ -1835,11 +1935,52 @@ def stack_strip(D: np.ndarray, W: np.ndarray, R: Optional[np.ndarray] = None,
                 m = float(np.median(ratio))
             else:
                 m = 0.0
-            thr = rej_k * mad + m * (R * sig)
-        bad = dev > thr[None]
+            thr = rej_k * mad + (m * (R * sig) / _s[:, 0, 0].reshape(-1, 1, 1)
+                                  if frame_sig is not None else m * (R * sig))
+        bad = dev > thr   # thr 可能是 (h,w) 或逐帧 (n,h,w)，两者都能正确广播
+        # ---- 天空区单侧压低伪迹（卫星线/月光斜纹）----
+        # 卫星线在注册后的帧里常常落在同一批像素上、且只「加亮」。对称的中位/MAD
+        # 会被它整体抬高，于是要么留线、要么把干净帧当离群剔掉。天空区（R<0.1）
+        # 改用 25% 分位当基准、只剔上侧：干净帧一个不丢，线帧被整段去掉。
+        if R is not None:
+            _sky = R < 0.1
+            if bool(_sky.any()):
+                _d = D[:, _sky]
+                if frame_sig is not None:
+                    _d = _d / _s[:, 0, 0][:, None]
+                _a = np.percentile(_d, 25, axis=0)
+                _lo = _d <= np.median(_d, axis=0)[None]
+                _sig = 1.4826 * np.median(np.abs(_d - _a[None]), axis=0)
+                _sig = np.maximum(_sig, 1e-12)
+                _hi = (_d - _a[None]) / _sig[None]
+                _b = _hi > rej_k
+                _nb = _b.sum(axis=0)
+                _okb = _nb <= 0.8 * n
+                _b &= _okb[None]
+                bad[:, _sky] = _b
+                del _d, _a, _lo, _sig, _hi, _b
         nbad = bad.sum(axis=0)
         expected = n * math.erfc(rej_k / 2.0 ** 0.5)   # 噪声期望误排数（κ 以 σ 为单位）
-        bad &= (nbad - expected <= max(1.0, rej_max_frac * n))[None]     # 剔除比例上限
+        _ok = (nbad - expected <= max(1.0, rej_max_frac * n))
+        # 单侧豁免：卫星线/流星这类「只往上偏」的伪迹常出现在 >1/3 的帧里，
+        # 会被上面的比例上限整片挡住（这就是"怎么设都排不掉"的原因）。
+        # 判据：被剔样本几乎全在中位上侧（≥95%），且下侧几乎没有 → 判为单侧伪迹，
+        # 允许剔到 70%；两侧都有明显离群时仍按原上限，避免误伤共有结构。
+        if R is None:
+            _hi = (dev > thr) & (D > anchor[None])
+        else:
+            _hi = (dev > thr) & (D > anchor[None])
+        _nhi = _hi.sum(axis=0)
+        _nlo = nbad - _nhi
+        _one = (_nlo <= 0.05 * n) & (_nhi - expected <= 0.7 * n)
+        bad &= (_ok | _one)[None] if _ok.ndim == 0 else (_ok | _one)
+        if lsp_acc is not None:
+            # 大尺度排异（LSPR）所需的「半阈值可疑样本」累加：只加一次原子/一次乘，
+            # 事后若该像素落在细长结构里，就用代数把可疑部分整体减掉（无需第二遍读盘）
+            _elev = dev > (_lsp_half * thr)
+            lsp_acc['we'] += (W * _elev).sum(axis=0, dtype=np.float32)
+            lsp_acc['wde'] += (W * D * _elev).sum(axis=0, dtype=np.float32)
+            lsp_acc['cnte'] += _elev.sum(axis=0)
         rej_rate = float(bad.mean())
         W = np.where(bad, np.float32(0.0), W)
     else:
@@ -1920,7 +2061,7 @@ _MEM: Dict[str, object] = {}      # 工作进程内：帧后端访问，由 _wor
 
 
 def plan_workers(per_worker_bytes: int, what: str = '', cap: int = CAP_WORKERS) -> int:
-    """进程数 = min(核数−1, cap, 可用内存 ÷ 每进程需求)
+    """进程数 = min(核数-1, cap, 可用内存 ÷ 每进程需求)
 
     cap 按阶段给（见 CAP_* 常数）：内存型阶段（叠加）受内存约束、cap 小；
                算力型阶段（测星点，只取星点小窗）几乎不占内存，cap 可放到核数级别。
@@ -1972,10 +2113,11 @@ def _task_fwhm(job) -> Tuple[int, float, int, int]:
     只从帧后端取星点小窗，不物化整帧 —— 一帧 244 MiB 而小窗合计 ~0.5 MiB，
             这一步因此从"每帧重读一整帧"变成"几乎免费"。
     """
-    i, stars = job
+    i, stars, srch = job
     # 拟合计数发生在子进程里，父进程看不见 → 用增量带回（并发时父进程累加）
     n0, c0 = _FIT_STAT['n'], _FIT_STAT['conv']
-    v, fx = measure_fwhm_frame(_MEM['mm'], i, _MEM['off'], stars, with_flux=True)
+    v, fx = measure_fwhm_frame(_MEM['mm'], i, _MEM['off'], stars, with_flux=True,
+                                search=int(srch or 0))
     return int(i), v, fx, _FIT_STAT['n'] - n0, _FIT_STAT['conv'] - c0
 
 
@@ -1996,11 +2138,12 @@ def _task_trail(job) -> Tuple[int, float, float]:
 
 def _task_strip(job):
     """一条带的权重 + 排异 + 加权平均（与串行的三段调用完全同序同式）"""
-    y0, y1, Rr, C, S, A, B, rej_k, sky0, rej_gate, T, fp, beta = job
-    W = strip_weights(C, S, Rr, A, B, T=T, fp=fp, beta=float(beta))
+    y0, y1, Rr, C, S, A, B, rej_k, sky0, rej_gate, T, fp, beta, sig, wcap = job
+    W = strip_weights(C, S, Rr, A, B, T=T, fp=fp, beta=float(beta), cap=float(wcap))
     mm, off = _MEM['mm'], _MEM['off']
     D = np.stack([mm[i, y0:y1] - np.float32(off[i]) for i in range(len(C))])
-    s, ne, rr = stack_strip(D, W, Rr, sky0, rej_k=rej_k, rej_max_frac=rej_gate)
+    s, ne, rr = stack_strip(D, W, Rr, sky0, rej_k=rej_k, rej_max_frac=rej_gate,
+                            frame_sig=sig)
     return s, ne, rr, float(W.max(axis=0).mean())
 
 
@@ -2276,7 +2419,7 @@ def _ca_shift_axis(a: np.ndarray, s: float, axis: int) -> np.ndarray:
 
 
 def _ca_estimate(G: np.ndarray, R: np.ndarray, B: np.ndarray, log, n_star: int = 60):
-    """用亮星重心估 (R−G)、(B−G) 的亚像素偏移，返回 ((dyR,dxR),(dyB,dxB))。"""
+    """用亮星重心估 (R-G)、(B-G) 的亚像素偏移，返回 ((dyR,dxR),(dyB,dxB))。"""
     try:
         from scipy import ndimage
     except Exception:
@@ -2349,7 +2492,7 @@ def _find_cfa_ref(photos: Path) -> Optional[Path]:
 
 
 def _ca_from_fs(fs, pattern: str, log, n_star: int = 50):
-    """在帧组首帧上估 (R−G)、(B−G) 偏移：判断这套系统有没有明显色差。"""
+    """在帧组首帧上估 (R-G)、(B-G) 偏移：判断这套系统有没有明显色差。"""
     try:
         _src = np.asarray(fs.frame(0), np.float32)
         R = _cfa.plane(_src, pattern, 'R')
@@ -3133,7 +3276,7 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
     # A 完全按用户填的走（彩机/黑白都不再自动改），选项栏下方给了建议值。
     # 但真 CFA 下 A>6 会让「最锐的那一帧」在逐像素上独占权重：实测用户 78 帧 B、
     # A=10 时单帧最大权重是均值的 409 倍，成品在小星周围出现 8.5%~28.6% 的
-    # 低于天空 −2σ 的像素（A=6 时 0.5%，A=4 时 0.3%）。这里对真 CFA 设上限 6，
+    # 低于天空 -2σ 的像素（A=6 时 0.5%，A=4 时 0.3%）。这里对真 CFA 设上限 6，
     # 并在日志里说明；要保留原值请设 DWT_A_KEEP=1。
     if _CFA.get('pattern') and A > 6.0 and os.environ.get('DWT_A_KEEP', '') != '1':
         log(f'[CFA] 清晰度 A 上限 6：你填的 {A:g} 会让最锐帧在逐像素上独占权重'
@@ -3161,11 +3304,19 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
     _emit('读帧', 0.0, '准备')
 
     # ---- 阶段 0：读帧 + 帧级归一（自动选驻留 / memmap）----
-    center = resolve_center(frames, crop, parse_center(p.center))
+    # --frame 模式下画布就是参考栅格，--crop 只是保存时的数组切片：帧必须整幅
+    # 参与叠加（只裁输入的话，画布中心那块根本没有数据，切出来是空的），
+    # 所以输入帧不裁，裁剪框在写盘前按画布坐标算。
+    _frame_mode = bool(str(getattr(p, 'frame', '') or '').strip())
+    _crop_in = int(crop or 0)
+    if _frame_mode and _crop_in > 0:
+        log(f'[裁剪] --frame 模式：输入帧不裁，{_crop_in}×{_crop_in} 在保存时按画布坐标切')
+        _crop_in = 0
+    center = resolve_center(frames, _crop_in, parse_center(p.center))
     # 三通道共用几何时，读帧 / 减背景 / 量天空这十几秒只需做一次。
     # 同一个 run 内按（帧列表、裁剪、中心、上限、背景模型）缓存；帧数据只读
     # （拆色在 _PlaneFS 里按需做），复用不会污染任何通道。
-    _ck = (tuple(str(f) for f in frames), int(crop), tuple(center or ()),
+    _ck = (tuple(str(f) for f in frames), int(_crop_in), tuple(center or ()),
            int(limit or 0), int(getattr(p, 'bgdeg', 1) or 0),
            int(getattr(p, 'bg_r', 0) or 0), bool(keep_frames))
     _hit = _FS_CACHE.get(_ck)
@@ -3179,13 +3330,10 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
         except Exception:
             pass
     else:
-        fs = prepare_frames(frames, ';'.join(str(s) for s in sources), crop, center,
+        fs = prepare_frames(frames, ';'.join(str(s) for s in sources), _crop_in, center,
                             limit, frames_dir, keep_frames=keep_frames,
-                            bgdeg=(0 if _flag(getattr(p, 'ln_xnml', False))
-                                   else int(getattr(p, 'bgdeg', 1) or 0)),
-                            bg_r=int(getattr(p, 'bg_r', 0) or 0),
-                            bg_tiles=int(_flag(getattr(p, 'bg_tiles', False))),
-                            ln_xnml=int(_flag(getattr(p, 'ln_xnml', False))))
+                            bgdeg=int(getattr(p, 'bgdeg', 1) or 0),
+                            bg_r=int(getattr(p, 'bg_r', 0) or 0))
         if _CFA.get('pattern'):
             fs._shared = True
         _FS_CACHE[_ck] = fs
@@ -3235,20 +3383,6 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
     # 用每帧自己的背景梯度模型估每格天空，再按散粒噪声把 σ 缩放到该格，
     # 得到 S_i(cell) = median_i σ_i(cell)/σ_i(cell)：亮格自动少用被污染的帧。
     _S_field = None
-    if _flag(getattr(p, 'local_snr', 0)):
-        try:
-            import sigma_field as _sf
-            _S_field, _sinfo = _sf.weight_field(
-                fs, sig, gh=int(getattr(p, 'local_snr_grid', 8) or 8),
-                gw=int(getattr(p, 'local_snr_grid', 8) or 8),
-                clip_k=float(_k_clip or 3.0))
-            log(f'[局部权重] 天空 {_sinfo["sky_min"]:.3g}~{_sinfo["sky_max"]:.3g}'
-                f'（{_sinfo["sky_ratio"]:.2f}×），S 场 {_sinfo["S_min"]:.3f}~{_sinfo["S_max"]:.3f}'
-                f'（中位 {_sinfo["S_med"]:.3f}）；{_S_field.shape[1]}×{_S_field.shape[2]} 格，'
-                f'暗处被月光抬高的帧会自动降权（本模式走 CPU 叠加）')
-        except Exception as _e:
-            _S_field = None
-            log(f'[局部权重] 构建失败，退回全局 S（不影响本次）：{_e}')
     sig_out = sig * scale_out          # 展示与落盘量纲 = 成品量纲（内部仍用 sig 算比值）
     log(f'[S] 单帧信噪比权重（σ_中位/σ_i）{S.min():.3f}~{S.max():.3f}  中位 {np.median(S):.3f}')
     log(f'[σ] 逐帧噪声 {sig_out.min():.4e}~{sig_out.max():.4e}'
@@ -3323,6 +3457,35 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
     if _c_star and len(stars) > _c_star:
         _step = max(1, len(stars) // _c_star)
         _cs = stars[::_step][:_c_star]
+    # ---- 卫星拖尾：整帧剔除（放在 fmed/C 统计之前，让权重表也不含它）----
+    # 为什么不是降权：strip_weights 逐像素归一 mean_i(W)=1，某个画布像素只有这一帧
+    # 覆盖时（素材抖动到 ±2900 px，这种像素很多），分母只剩它自己，权重被整体约掉，
+    # 拖尾照样原样印进成品。实测把 idx25 的 C 从 1.37993 压到 0.896952（份额 0.656%
+    # → 0.0096%，68×），沿线幅度只从 +2.97e-5 降到 +2.49e-5（-16%）；而整帧不参与
+    # 叠加时同一条线降到 +1.03e-6。所以这里按"帧"剔除，不做标量惩罚。
+    _tdrop = np.zeros(n, bool)
+    _trail_info = {}
+    _td = bool(getattr(p, 'trail_drop', True))
+    _tp = float(getattr(p, 'trail_penalty', 1.0) or 0.0)
+    if _td:
+        t1c = time.perf_counter()
+        for i in range(n):
+            _check_cancel()
+            try:
+                _px, _ln = trail_pixels(fs.frame(i))
+            except Exception:
+                _px, _ln = 0, 0.0
+            if _ln > 0:
+                _tdrop[i] = True
+                _trail_info[i] = (_px, _ln)
+            _emit('查拖尾', (i + 1) / max(n, 1), f'{i + 1}/{n} 帧')
+        if _tdrop.any():
+            log('[C] 卫星拖尾：剔除帧 '
+                + ' '.join(f'#{int(i)}（长 {_trail_info[i][1]:.0f}px）'
+                           for i in sorted(_trail_info))
+                + f'  参与 {int(n - _tdrop.sum())}/{n}  {time.perf_counter() - t1c:.1f}s')
+        else:
+            log(f'[C] 未检出卫星拖尾（{n} 帧全干净）  {time.perf_counter() - t1c:.1f}s')
     ini, ini_args = fs.reader
     nw = 0 if (not fs.parallelable or _no_parallel()) \
         else min(plan_workers(32 * 2 ** 20, '测星点', cap=CAP_FWHM), n)
@@ -3391,9 +3554,10 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
         if not _reuse_fw:
             _CFA['fwhm_cache'] = np.array(fwhms, np.float64, copy=True)
     elif nw > 1:
+        _srch = int(getattr(p, 'fwhm_search', 0) or 0)
         ex = ProcessPoolExecutor(max_workers=nw, initializer=ini, initargs=ini_args)
         try:
-            for i, v, fx, dn, dc in ex.map(_task_fwhm, ((i, _cs) for i in range(n)),
+            for i, v, fx, dn, dc in ex.map(_task_fwhm, ((i, _cs, _srch) for i in range(n)),
                                            chunksize=1):
                 _check_cancel()
                 fwhms[i] = v
@@ -3405,8 +3569,11 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
     else:
         for i in range(n):
             _check_cancel()
-            fwhms[i] = measure_fwhm_frame(fs.mm, i, fs.off, _cs)
+            fwhms[i] = measure_fwhm_frame(fs.mm, i, fs.off, _cs,
+                                         search=int(getattr(p, 'fwhm_search', 0) or 0))
             _emit('测星点', (i + 1) / max(n, 1), f'{i + 1}/{n} 帧')
+    if _tdrop.any():
+        fwhms[_tdrop] = np.nan          # 拖尾帧不进 fmed/C，也不进权重表
     ok = np.isfinite(fwhms)
     if not bool(ok.any()):
         log('[C] 所有帧的 FWHM 都没量出来（星点太少或拟合失败）→ 清晰度权重按 1.0 处理')
@@ -3418,11 +3585,40 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
         f' {np.nanmin(fwhms):.2f}~{np.nanmax(fwhms):.2f}px  中位 {fmed:.2f}px  '
         f'{time.perf_counter() - t1:.1f}s')
     log(f'[C] 清晰度权重（FWHM_中位/FWHM_i）{C.min():.3f}~{C.max():.3f}')
-    order = np.argsort(fwhms)
+    order = np.argsort(np.where(np.isfinite(fwhms), fwhms, np.inf))
     log('[C] 最锐 3 帧 ' + '  '.join(
         f'#{int(i)}({fwhms[int(i)]:.2f}px)' for i in order[:3]))
     log('[C] 最糊 3 帧 ' + '  '.join(
         f'#{int(i)}({fwhms[int(i)]:.2f}px)' for i in order[-3:]))
+
+    # ---- 卫星拖尾惩罚（退路，默认关）：trail_drop=False 且 trail_penalty<1 时才走 ----
+    # 保留是因为有些素材里拖尾只擦过边缘、整帧剔除代价太大；但要知道它的局限：
+    # 某像素只有这一帧覆盖时，逐像素归一 mean_i(W)=1 会把标量权重整体约掉，
+    # 沿线照样留痕（实测只能压掉 16%）。能剔除就剔除。
+    if (not _td) and 0.0 < _tp < 0.999:
+        t1c = time.perf_counter()
+        _hit = []
+        for i in range(n):
+            _check_cancel()
+            try:
+                _px, _ln = trail_pixels(fs.frame(i))
+            except Exception:
+                _px, _ln = 0, 0.0
+            if _ln > 0:
+                _hit.append((i, _px, _ln))
+            _emit('查拖尾', (i + 1) / max(n, 1), f'{i + 1}/{n} 帧')
+        if _hit:
+            _mul = np.ones(n, np.float64)
+            for _i, _px, _ln in _hit:
+                _mul[_i] = _tp
+            C = C * _mul
+            log(f'[C] 卫星拖尾惩罚 {len(_hit)} 帧 ×{_tp:.2f}（检出长直线结构，未剔除）  '
+                f'{time.perf_counter() - t1c:.1f}s')
+            for _i, _px, _ln in sorted(_hit, key=lambda r: -r[2])[:3]:
+                log(f'[C] 拖尾帧 #{int(_i)} 长 {_ln:.0f}px / {_px} 像素  '
+                    f'FWHM {fwhms[int(_i)]:.2f}px  C→{C[int(_i)]:.3f}')
+        else:
+            log(f'[C] 未检出卫星拖尾（{n} 帧全干净）  {time.perf_counter() - t1c:.1f}s')
 
     # ---- 逐瓦片清晰度（可选）：每帧在 K×K 瓦片里各量一个 FWHM ----
     C_tiles = None
@@ -3474,7 +3670,7 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
 
     # ---- 拖线长度：逐帧二阶矩，供 star_grow 自动取值 ----
     #   帧级 λ1（沿长轴的方差）减去参考帧（最锐 k 帧）的 λ1，剩下的就是拖线本身
-    #   贡献的方差；均匀拖线长度 L 满足 λ1−λ1_ref = L²/12。
+    #   贡献的方差；均匀拖线长度 L 满足 λ1-λ1_ref = L²/12。
     star_grow = 0.0
     t2 = time.perf_counter()
     if star_grow_pct > 0:
@@ -3576,10 +3772,25 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
         return _n
 
     drz_on = bool(getattr(p, 'drizzle', False))
-    if bool(int(getattr(p, 'aligned', 0) or 0)):
-        if drz_on:
-            log('[对齐] 输入已对齐模式：跳过配准与重采样，直接加权叠加')
-        drz_on = False
+    _aligned_in = bool(int(getattr(p, 'aligned', 0) or 0))
+    # --frame / --crop 的参考栅格信息：在这里先初始化。drizzle 可能被下面的
+    # “已对齐且 ×1”分支关掉，那时写盘前的切片判断若再引用就会 NameError。
+    _frame_ref = str(getattr(p, 'frame', '') or '').strip()
+    _ref_wh = None
+    _inv_grid = 1.0
+    if _aligned_in:
+        # 旧行为：无条件关掉 drizzle → --drizzle-scale 被忽略，成品恒为 1×（bug）。
+        # 现在保留用户要求的倍率：已对齐的帧位移≈0，走 drizzle 只是把样本投到 s× 网格；
+        # s=1 时下面「已基本对齐 → 跳过重采样」会自动生效，等价于旧行为。
+        _s_al = float(getattr(p, 'drizzle_scale', 1.0) or 1.0)
+        if drz_on and _s_al > 1.001:
+            log('[对齐] 输入已对齐模式：跳过配准修正（位移≈0），仍按 ×%g 输出网格做 drizzle'
+                % _s_al)
+        else:
+            # ×1 且已对齐：直接加权叠加最锐（实测 2.55px vs drizzle 3.17px）
+            if drz_on:
+                log('[对齐] 输入已对齐且 ×1：不做 drizzle，直接加权叠加（最锐）')
+            drz_on = False
     # 非 drizzle 路径也要有 T/fp：默认等价于关闭吞吐权重
     fp = float(getattr(p, 'flux_pow', FLUX_POW) or 0.0)
     T = None
@@ -3620,7 +3831,7 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
                 '2× 上采样约需 4 倍帧数；pixfrac 保持你填的 {0:g}'.format(drz_p))
     if _CFA.get('pattern') and not drz_on:
         # 彩机素材不走 drizzle 时，四个 CFA 相位只能按整像素落点，抖动信息全部丢失，
-        # 星点周围会留下低于天空的坑（实测用户 78 帧 B：28.6% 的小星有 −2σ 像素，
+        # 星点周围会留下低于天空的坑（实测用户 78 帧 B：28.6% 的小星有 -2σ 像素，
         # 同样参数开 drizzle 后降到 3%）。这里直接强制开启，并说明原因。
         drz_on = True
         log('[CFA] 彩机素材必须做 drizzle：已自动启用（1× 网格，pixfrac 按你填的）——'
@@ -3724,6 +3935,28 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
                         log('[缓存] 保存失败（不影响本次叠加，下次仍会重测）')
                 except Exception as _e:
                     log(f'[缓存] 写入失败（不影响本次）：{_e}')
+        # ---- 卫星拖尾帧整帧剔除：直接从配准结果里划掉（keep / dx / dy / n_keep 一起改）----
+        if _tdrop.any():
+            _kp = np.asarray(sh['keep'], bool).copy()
+            _ncut = 0
+            for _i in np.nonzero(_tdrop)[0]:
+                if _i < len(_kp) and bool(_kp[_i]):
+                    _kp[_i] = False
+                    _ncut += 1
+                try:
+                    sh['dx'][_i] = np.nan
+                    sh['dy'][_i] = np.nan
+                except Exception:
+                    pass
+                if 'theta' in sh:
+                    try:
+                        sh['theta'][_i] = np.nan
+                    except Exception:
+                        pass
+            sh['keep'] = _kp
+            sh['n_keep'] = int(np.count_nonzero(_kp))
+            log(f'[筛选] 卫星拖尾帧不参与叠加：{_ncut}/{n} 帧  '
+                f'（#{" #".join(str(int(i)) for i in np.nonzero(_tdrop)[0])}）')
         _drop = [int(i) for i in np.nonzero(~np.asarray(sh['keep'], bool))[0]]
         if _drop:
             log(f'  [叠加] 未参与的帧索引：{_drop[:40]}'
@@ -3760,9 +3993,11 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
         _excluded_rows = []
         for _i in range(n):
             _why = []
+            if _tdrop[_i]:
+                _why.append('卫星拖尾（长 %.0fpx）' % _trail_info.get(_i, (0, 0.0))[1])
             if not _reg_ok[_i]:
                 _why.append('配准失败（星点对不上或全星验证未过）')
-            if _fm > 0 and not (fwhms[_i] <= _fm):
+            if _fm > 0 and np.isfinite(fwhms[_i]) and not (fwhms[_i] <= _fm):
                 _why.append('单帧 FWHM %.2fpx > 上限 %.2fpx' % (fwhms[_i], _fm))
             if _why:
                 _excluded_rows.append({'idx': int(_i),
@@ -3808,6 +4043,26 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
         # ---- 输入本身已经对齐（例如 WBPP 的 registered 帧）就别再插值一次 ----
         #   实测同一批 registered 帧：走 drizzle 1x = 2.66px，直接加权叠加 = 2.47px，
         #   差的 0.19px 全是重采样核的代价；DWT 原版叠 registered 帧也不插值。
+        if _aligned_in:
+            # 输入已由 WBPP 注册：几何就是单位变换。不再用我们自己的星点匹配结果
+            # （对已对齐帧只会引入几十分之一像素的抖动，叠加后等于多插值一次 ⇒ 更糊）。
+            dx = np.zeros_like(np.asarray(dx, np.float64))
+            dy = np.zeros_like(np.asarray(dy, np.float64))
+            th = np.zeros_like(np.asarray(th, np.float64))
+            kk = np.ones_like(np.asarray(kk, np.float64))
+            log('[对齐] 已对齐输入：位移/旋转/尺度置为 0/1，不再二次配准'
+                '（×1 时自动跳过重采样；>1 时只把样本投到 s× 网格）')
+        # 画布必须先算出来，下面的「已对齐→跳过 drizzle」判据要用它的尺寸
+        try:
+            drz_plan = plan_output(fs.shape, dx, dy, drz_s, theta=th, k=kk)
+        except Exception:
+            drz_plan = None
+        # --frame / --crop 的参考栅格信息：必须在 drizzle 分支之外初始化。
+        # 否则 `--aligned 1` 且 ×1 时 drizzle 被关掉，这段赋值被跳过，
+        # 写盘前的切片判断会 NameError: _frame_ref（2.7.119-D 的回归）。
+        _frame_ref = str(getattr(p, 'frame', '') or '').strip()
+        _inv_grid = 1.0
+        _ref_wh = None
         _fin = np.isfinite(dx) & np.isfinite(dy)
         if drz_on and _fin.any():
             _mx = float(np.nanmax(np.abs(dx[_fin])))
@@ -3815,9 +4070,10 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
             _mt = float(np.nanmax(np.abs(th[_fin])))
             _mk = float(np.nanmax(np.abs(kk[_fin] - 1.0)))
             _cfa_now = bool(_CFA.get('raw') and _CFA.get('ch'))
+            _fh, _fw = int(fs.shape[0]), int(fs.shape[1])
             _canvas_is_frame = (drz_plan is not None
-                                and int(drz_plan.get('H', 0)) == int(h)
-                                and int(drz_plan.get('W', 0)) == int(w))
+                                and int(drz_plan.get('H', 0)) == _fh
+                                and int(drz_plan.get('W', 0)) == _fw)
             if (_mx < 0.75 and _my < 0.75 and _mt < 0.05 and _mk < 0.002
                     and not _cfa_now and _canvas_is_frame):
                 drz_on = False
@@ -3830,7 +4086,7 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
             elif (not _cfa_now) and (not _canvas_is_frame) and _mx < 0.75 and _my < 0.75:
                 log('[drizzle] 帧间已对齐，但输出画布 %dx%d ≠ 帧 %dx%d（亚像素余量），'
                     '仍走 drizzle 以保证 R 场与带内数据同一网格'
-                    % (int(drz_plan.get('W', 0)), int(drz_plan.get('H', 0)), w, h))
+                    % (int(drz_plan.get('W', 0)), int(drz_plan.get('H', 0)), _fw, _fh))
 
         # ---- 吞吐 T_i：在配准后的真实星点位置上测，跨帧同一颗星才有可比性 ----
         #   形状（C）和噪声（S）都不回答"这帧收了多少光"：通透的夜晚信号高、
@@ -3887,6 +4143,7 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
         drz_plan = plan_output(fs.shape, dx, dy, drz_s, theta=th, k=kk)
         _frame_ref = str(getattr(p, 'frame', '') or '').strip()
         _inv_grid = 1.0          # 参考栅格相对原生像素的放大倍数（无参考图时为 1）
+        _ref_wh = None           # 参考栅格的 (宽,高)；--crop 切片要拿它核对画布
         if _frame_ref and matchref is not None:
             try:
                 _refv = np.asarray(
@@ -3976,27 +4233,39 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
                                 f'({_off[0]:+.2f}, {_off[1]:+.2f})px')
                     except Exception as _e2:
                         log(f'[网格] 星点对账跳过（{type(_e2).__name__}: {_e2}）')
-                    # 输出网格决定「画布几何」，但用户选的 drizzle 倍率是
-                    # 相对**原生像素**的。参考图本身可能就是 2× drizzle 产物
-                    # （文件名带 _drizzle_2x，或星点匹配量到 _inv≈2），
-                    # 直接再乘一次会让画布变成 4×，星点被拉成 4 像素方糖。
-                    # 所以这里换算成「相对参考栅格」的倍率：s = 倍率 / _inv。
+                    # 输出网格就是参考栅格本身：画布宽高/原点都照参考像素，
+                    # 采样倍率固定 1（1 输出像素 = 1 参考像素 = _inv 倍原生像素）。
+                    # 以前按 s = 倍率 / _inv 折算，2× 的 master 会被缩回原生 1×，
+                    # 画布只有参考的一半，--crop 的切片坐标也就对不上参考像素。
                     _s_req = float(drz_s) if drz_on else 1.0
-                    _s_grid = _s_req / _inv if _inv else _s_req
-                    _s_grid = max(0.05, min(8.0, _s_grid))
-                    if abs(_inv - 1.0) > 0.02:
-                        log(f'[网格] 参考图本身是 {_inv:.2f}× 上采样（相对原生像素）；'
-                            f'drizzle {_s_req:g}× 按原生像素折算 → 画布 = 参考 × {_s_grid:.2f}')
-                    drz_plan = {'s': _s_grid, 'ox': 0.0, 'oy': 0.0,
-                                'W': int(round(_w * _s_grid)),
-                                'H': int(round(_h * _s_grid))}
-                    log(f'[网格] 输出画布取参考 {Path(_frame_ref).name}'
-                        f' {_w}×{_h} × {_s_grid:g} = {drz_plan["W"]}×{drz_plan["H"]}'
-                        f'（放大 {_inv:.4f}× 旋转 {_thm:+.2f}°）')
+                    if drz_on:
+                        if abs(_s_req - 1.0) > 1e-9:
+                            log(f'[网格] --frame 模式下画布固定为参考栅格，'
+                                f'--drizzle-scale {_s_req:g} 不生效（参考栅格已是最终采样）')
+                        drz_plan = {'s': 1.0, 'ox': 0.0, 'oy': 0.0,
+                                    'W': int(_w), 'H': int(_h)}
+                        log(f'[网格] 输出画布 = 参考 {Path(_frame_ref).name}'
+                            f' {_w}×{_h}（原点对齐参考像素，{_inv:.4f}× 原生像素，'
+                            f'旋转 {_thm:+.2f}°）')
+                    else:
+                        _s_grid = _s_req / _inv if _inv else _s_req
+                        _s_grid = max(0.05, min(8.0, _s_grid))
+                        drz_plan = {'s': _s_grid, 'ox': 0.0, 'oy': 0.0,
+                                    'W': int(round(_w * _s_grid)),
+                                    'H': int(round(_h * _s_grid))}
+                        log(f'[网格] 输出画布取参考 {Path(_frame_ref).name}'
+                            f' {_w}×{_h} × {_s_grid:g} = {drz_plan["W"]}×{drz_plan["H"]}'
+                            f'（放大 {_inv:.4f}× 旋转 {_thm:+.2f}°）')
+                    _ref_wh = (int(_w), int(_h))
                 else:
                     log(f'[网格] 参考图配准失败，退回包围盒画布：{_fi.get("error")}')
             except Exception as _e:
                 log(f'[网格] 参考网格不可用（{type(_e).__name__}: {_e}），退回包围盒画布')
+        # ---- --frame 与 --crop 同时给出：画布就是参考栅格，裁剪只是写盘前的
+        #      数组切片（不换算仿射/原点），切片框在保存时算。
+        if _frame_ref and int(crop or 0) > 0:
+            log(f'[裁剪] --frame 模式：画布 = 参考栅格 {_ref_wh or "?"}，'
+                f'写盘前切 {int(crop)}×{int(crop)}（超出画布会直接报错）')
         # ---- CFA：三通道必须共用同一个变换和同一张画布。各自配准会让画布差
         #      几个像素、通道之间整体错位（实测 R 12702 宽 vs G/B 12700 宽，
         #      合成出来是一堆分开的红绿蓝点）。这里存的必须是**帧块修正之后**的
@@ -4141,7 +4410,9 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
             _ho = max(16, int(round(16 * _px_scale * _sm)))
             _so = max(29, int(round(29 * _px_scale * _sm)))
             _so = _so | 1
-            _st = _seed_map(_plm, _px_scale * _sm)
+            # 星点位是在参考栅格上的（_seed_map 里已乘过 _inv），换成这张图的
+            # 画布像素要用它自己的 s；用 _px_scale*_sm 只有在 _inv=1 时才对。
+            _st = _seed_map(_plm, float(_plm['s']))
             _fr = float(measure_fwhm(sref, _st, fwhm_guess=6.0 * _px_scale * _sm,
                                      half=_ho, fit_shape=_so))
         except Exception:
@@ -4215,6 +4486,10 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
     elif _CFA.get('want_wshare') and _CFA.get('ch') == 'G':
         _CFA['share'] = (np.array(C, copy=True), np.array(S, copy=True),
                          None if T is None else np.array(T, copy=True))
+    # LSPR 帧域 pmap：drizzle 分支里由 r_d['p'] 赋值；aligned×1 走下面的 else
+    # 分支（不开 drizzle），若不在分支前初始化，后面 5241 读它就是 UnboundLocalError，
+    # 帧域否决门被 except 吞掉、静默退回叠加域判据。这里先置空，drizzle 分支照常覆盖。
+    _lsp_pmap = None
     if drz_on:
         # ---- drizzle：每帧按自己的位移落点，输出网格逐像素排异，分母 ΣW·c ----
         _gm = str(getattr(p, 'gpu', 'auto') or 'auto').lower()
@@ -4367,7 +4642,11 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
             _use_wgpu = False
         _wmap = None
         _PF = {'mul': 1.0}      # 两遍 drizzle：第二遍把液滴放大，只补未覆盖像素
+        _lsp_acc = None
+        _lsp = False
         def _do_stack():
+            _lsp_acc = None
+            _lsp = False
             if _use_wgpu:
                 _H2, _W2 = int(drz_plan['H']), int(drz_plan['W'])
                 _yy = np.clip(((np.arange(_H2) - float(drz_plan['oy'])) / float(drz_plan['s'])).astype(int), 0, h - 1)
@@ -4508,8 +4787,11 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
                                 pattern=None, channel=None,
                                 # 黑白素材永远不用满月帧补偿；显式传 0 以杜绝环境变量串味
                                 beta=float(_detail_beta(p)),
+                                cap=float(getattr(p, 'max_share', 0.0) or 0.0),
                                 # 逐瓦片清晰度（可选）：让每个区域各自挑最锐的帧
-                                Ctiles=C_tiles)
+                                Ctiles=C_tiles,
+                                # 帧域验证需要着色器实际用的 2×3 变换（p[0..5]）
+                                want_p=True)
                             try:
                                 # cropcover.crop_box 要的是「每像素被多少帧覆盖」的计数图；
                                 # fatom 返回的 cov 是权重和（< 帧数、边缘更小），直接当计数
@@ -4551,6 +4833,44 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
                     % (type(_e_wgpu).__name__, _e_wgpu))
                 _use_wgpu = False
                 r_d = _do_stack()
+            try:
+                _lsp_pmap = r_d.get('p') if isinstance(r_d, dict) else None
+            except Exception:
+                _lsp_pmap = None
+            _pmap_src = '着色器同源' if _lsp_pmap else None
+            # CPU 叠加没有着色器，r_d['p'] 为空 ⇒ 帧域否决门整段被跳过（2.7.122 及更早
+            # 都是这个状态）。这里按**与 GPU 着色器完全相同的公式**由 drz_plan + 每帧
+            # 变换补出 p6 表，让 p 表在 CPU 路径上同样存在：
+            #   X = p0*(gx+0.5) + p1*(gy+0.5) + p2
+            #   Y = p3*(gx+0.5) + p4*(gy+0.5) + p5
+            if (not _lsp_pmap) and int(getattr(p, 'crop', 0) or 0) > 0:
+                log('[LSPR] 帧域验证：--crop 路径没有可信的 p 表（画布原点被裁剪平移），'
+                    '本次只按叠加域判据')
+            if (not _lsp_pmap) and isinstance(r_d, dict) and drz_plan is not None and bool(drz_on) and int(getattr(p, 'crop', 0) or 0) == 0:
+                try:
+                    _sp = float(drz_plan.get('s', 1.0))
+                    _pox = float(drz_plan.get('ox', 0.0))
+                    _poy = float(drz_plan.get('oy', 0.0))
+                    _rows = []
+                    for _j in range(int(np.atleast_1d(dx).size)):
+                        _t = 0.0 if th is None else math.radians(float(th[_j]))
+                        _c, _sn = math.cos(_t), math.sin(_t)
+                        _k = float(kk[_j]) if kk is not None else 1.0
+                        _rows.append((_sp * _k * _c, -_sp * _k * _sn,
+                                      _sp * (-float(dx[_j])) + _pox,
+                                      _sp * _k * _sn, _sp * _k * _c,
+                                      _sp * (-float(dy[_j])) + _poy))
+                    # 与 GPU 同类型：dict{帧号: (p0..p5)}，下游有 dict(_lsp_pmap) 与
+                    # 真值判断（数组会触发 "truth value ... is ambiguous"）
+                    _lsp_pmap = {int(_i): _rows[_i] for _i in range(len(_rows))}
+                    r_d['p'] = _lsp_pmap
+                    _pmap_src = 'CPU 同源（drz_plan 合成）'
+                    log('[LSPR] 帧域验证：p 表 %d 帧（CPU 同源，由 drz_plan 合成）'
+                        % len(_lsp_pmap))
+                except Exception as _e_p:
+                    _lsp_pmap = None
+                    if os.environ.get('DWT_WGPU_DEBUG') == '1':
+                        log('[LSPR][debug] CPU p 表合成失败：%s: %s' % (type(_e_p).__name__, _e_p))
             if bool(int(getattr(p, 'two_pass', 0) or 0)):
                 _wmap = _local_sharp_maps(fs, np.arange(n), drz_plan, 64, log)
                 if _wmap is not None:
@@ -4597,9 +4917,39 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
         finally:
             if not getattr(fs, '_shared', False):
                 fs.close(keep=keep_frames)
+        globals()['_GPU_WMAX'] = True
         Stk = r_d['stack']
         neff = r_d['neff']
         cov_map = r_d.get('ncov')
+        _lspd = r_d.get('lsp')
+        if _lspd:
+            try:
+                import lsp as _lsp_mod
+                _cs = _lspd.get('cnte')
+                _S0 = Stk if Stk.ndim == 2 else None
+                if _S0 is not None and _cs is not None and _cs.size == _S0.size:
+                    _ht = _lspd.get('hits')
+                    _rate = (_cs / np.maximum(_ht if _ht is not None else 1.0, 1.0)).reshape(_S0.shape)
+                    if os.environ.get('DWT_LSP_DUMP'):
+                        np.save(os.environ['DWT_LSP_DUMP'], _rate.astype(np.float32))
+                    _M = _lsp_mod.detect(_rate, 1, R=R, logf=log)
+                    if _M is not None and bool(_M.any()):
+                        _cw = (cov_map if cov_map is not None else r_d.get('cov'))
+                        _cw = np.asarray(_cw, np.float32)
+                        _we = _lspd['we'].reshape(_S0.shape)
+                        _wde = _lspd['wde'].reshape(_S0.shape)
+                        _den = _cw - _we
+                        _ok = _M & (_den > 0.25 * np.maximum(_cw, 1e-12))
+                        if bool(_ok.any()):
+                            _num = _S0 * _cw - _wde
+                            _corr = _num / np.maximum(_den, 1e-12)
+                            _S0[_ok] = _corr[_ok].astype(np.float32)
+                            log('[LSPR] 大尺度排异：结构 %d 像素（%.3f%%），修正 %d'
+                                % (int(_M.sum()), 100.0 * float(_M.mean()), int(_ok.sum())))
+                        else:
+                            log('[LSPR] 检出结构 %d 像素，可用样本不足，未改动' % int(_M.sum()))
+            except Exception as _e_lsp:
+                log('[LSPR] 后处理失败（%s: %s），维持原结果' % (type(_e_lsp).__name__, _e_lsp))
         rej_rate = float(r_d['rej_rate'])
         wmax = [float(r_d['wmax'])]
         del r_d
@@ -4612,6 +4962,14 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
         strip = plan_strip(n, w, fs.resident_bytes, workers=max(1, nw), logf=log)
         Stk = np.empty((h, w), np.float32)
         neff = np.empty((h, w), np.float32)
+        _lsp = bool(int(os.environ.get('DWT_LSP', '0')))
+        _lsp_acc = None
+        if _lsp:
+            _lsp_acc = {'we': np.zeros((h, w), np.float32),
+                        'wde': np.zeros((h, w), np.float32),
+                        'cnte': np.zeros((h, w), np.float32),
+                        'sw': np.zeros((h, w), np.float32),
+                        'swd': np.zeros((h, w), np.float32)}
         t2 = time.perf_counter()
         rej_num = rej_den = 0.0
         wmax = []
@@ -4626,7 +4984,9 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
                     _beta_st = float(_detail_beta(p))
                     jobs = ((y0, min(h, y0 + strip), R[y0:y0 + strip],
                              band_cfield(C, C_tiles, y0, min(h, y0 + strip), h, w), S, A, B, rej_k,
-                             fs.sky0, rej_gate, T, fp, _beta_st)
+                             fs.sky0, rej_gate, T, fp, _beta_st,
+                             (fs.sigma if bool(getattr(p, 'rej_z', False)) else None),
+                             float(getattr(p, 'max_share', 0.0) or 0.0))
                             for y0 in range(0, h, strip))
                     for k, (s, ne, rr, wm) in enumerate(ex.map(_task_strip, jobs, chunksize=1)):
                         _check_cancel()
@@ -4653,12 +5013,21 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
                     _check_cancel()
                     y1 = min(h, y0 + strip)
                     _beta = _detail_beta(p)
+                    _rej_z = bool(getattr(p, 'rej_z', False))
+                    _wcap = float(getattr(p, 'max_share', 0.0) or 0.0)
                     if _S_field is None or _sf_mod is None:
                         W = strip_weights(band_cfield(C, C_tiles, y0, y1, h, w),
-                                          S, R[y0:y1], A, B, T=T, fp=fp, beta=_beta)
+                                          S, R[y0:y1], A, B, T=T, fp=fp, beta=_beta, cap=_wcap)
                         D = fs.stack_strips(y0, y1)
                         s, ne, rr = stack_strip(D, W, R[y0:y1], fs.sky0, rej_k=rej_k,
-                                                rej_max_frac=rej_gate)
+                                                rej_max_frac=rej_gate,
+                                                frame_sig=(fs.sigma if _rej_z else None),
+                                                lsp_acc=({'we': _lsp_acc['we'][y0:y1],
+                                                          'wde': _lsp_acc['wde'][y0:y1],
+                                                          'cnte': _lsp_acc['cnte'][y0:y1]} if _lsp_acc else None))
+                        if _lsp_acc is not None:
+                            _lsp_acc['sw'][y0:y1] = W.sum(axis=0, dtype=np.float32)
+                            _lsp_acc['swd'][y0:y1] = (W * D).sum(axis=0, dtype=np.float32)
                         Stk[y0:y1] = s
                         neff[y0:y1] = ne
                         cnt = float(s.size)
@@ -4679,12 +5048,13 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
                             S_c = rows.mean(axis=1)[:, cx]
                             W = strip_weights(
                                 band_cfield(C, C_tiles, y0, y1, h, w)[..., x0:x1],
-                                S_c, R[y0:y1, x0:x1], A, B, T=T, fp=fp, beta=_beta)
+                                S_c, R[y0:y1, x0:x1], A, B, T=T, fp=fp, beta=_beta, cap=_wcap)
                             if D_full is None:
                                 D_full = fs.stack_strips(y0, y1)
                             s, ne, rr = stack_strip(D_full[:, :, x0:x1], W,
                                                     R[y0:y1, x0:x1], fs.sky0,
-                                                    rej_k=rej_k, rej_max_frac=rej_gate)
+                                                    rej_k=rej_k, rej_max_frac=rej_gate,
+                                                    frame_sig=(fs.sigma if _rej_z else None))
                             Stk[y0:y1, x0:x1] = s
                             neff[y0:y1, x0:x1] = ne
                             cnt = float(s.size)
@@ -4698,6 +5068,24 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
             # 正常跑完与中途终止都要清理临时帧文件（三通道共享时由 _run 收尾统一关）
             if not getattr(fs, '_shared', False):
                 fs.close(keep=keep_frames)
+    if _lsp_acc is not None:
+        try:
+            import lsp as _lsp_mod
+            _M = _lsp_mod.detect(_lsp_acc['cnte'], n, R=R, logf=log)
+            if _M is not None and bool(_M.any()):
+                _sw = _lsp_acc['sw']; _swd = _lsp_acc['swd']
+                _we = _lsp_acc['we']; _wde = _lsp_acc['wde']
+                _den = _sw - _we
+                _ok = _M & (_den > 0.25 * np.maximum(_sw, 1e-12))
+                if bool(_ok.any()):
+                    _corr = (_swd - _wde) / np.maximum(_den, 1e-12)
+                    Stk[_ok] = _corr[_ok].astype(np.float32)
+                    log('[LSPR] 大尺度排异：结构覆盖 %d 像素（%.3f%%），可修正 %d，已扣除可疑样本'
+                        % (int(_M.sum()), 100.0 * float(_M.mean()), int(_ok.sum())))
+                else:
+                    log('[LSPR] 检出结构 %d 像素，但可修正样本不足，未改动' % int(_M.sum()))
+        except Exception as _e_lsp:
+            log('[LSPR] 后处理失败（%s: %s），维持原结果' % (type(_e_lsp).__name__, _e_lsp))
     # 条带全部落位后一次回乘（串行/并行在此汇合，只乘一次；元素级乘法与切分无关）
     Stk *= np.float32(scale_out)
     log(f'[量纲] 成品回乘 ×{scale_out:g}（曝光中位 {t_med:g}s / 归一基准 {EXPTIME_REF:g}s），'
@@ -4709,12 +5097,20 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
         rej_rate = rej_num / max(rej_den, 1.0)
         log(f'[W] A={A:g} B={B:g}（B=2 为逆方差最优）  条带 {strip} 行 × '
             f'{int(np.ceil(h / strip))} 条  归一后 mean_i(W)=1')
-    log(f'[W] 单帧最大权重（条带均值）{np.mean(wmax):.3f}  '
-        f'等权份额 = {1.0:.3f} → 最大独占约 {np.mean(wmax):.1f}× 份额')
+    if globals().get('_GPU_WMAX', False):
+        # GPU 路径返回的 'wmax' 是覆盖和（cov.max()），不是逐帧最大权重
+        log(f'[W] 单帧最大权重：GPU 路径不统计该量（这里的 {np.mean(wmax):.1f} 是覆盖和）')
+    else:
+        log(f'[W] 单帧最大权重（条带均值）{np.mean(wmax):.3f}  '
+            f'等权份额 = {1.0:.3f} → 最大独占约 {np.mean(wmax):.1f}× 份额')
+    _wc_used = float(getattr(p, 'max_share', 0.0) or 0.0)
+    if 0.0 < _wc_used < 1.0 and n > 1:
+        _L = 0.5 * float(np.log(max((n - 1) * _wc_used / (1.0 - _wc_used), 1e-9)))
+        log(f'[W] 份额上限 {_wc_used:.0%}：对数权重 clamp 到 ±{_L:.3f}'
+            f'（最重帧 ≤ 其余帧 {np.exp(2 * _L):.1f} 倍 → 任一帧份额 ≤ {_wc_used:.0%}）')
     log(f'[叠加] 完成 {time.perf_counter() - t2:.1f}s  排异剔除率 {rej_rate:.3%}')
     log(f'[叠加] N_eff 中位 {np.median(neff):.2f}/{n}  '
         f'P10 {np.percentile(neff, 10):.2f}  最小 {neff.min():.2f}')
-
     # 分区分读：细节区 vs 朦胧区的 N_eff 与噪声
     det = R > 0.5
     amb = R < 0.1
@@ -4870,6 +5266,101 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
                             % (np.array2string(np.round(_g / _gm, 4), separator=','), _sp))
             except Exception as _e:
                 log('[CFA] 去格点失败（%s），跳过' % _e)
+        # ── 大尺度结构排异（LSPR 等价）：在叠加域检出细长直线结构并扣除 ──
+        # 判据不是“像素离群”而是“该像素属于一个跳很多像素的细长直线”；
+        # 只在 |d-中心| ≤ 4w 的带内做加性扣除，带外像素逐位不变。DWT_LSPR=0 关闭。
+        _lspn = 0
+        if str(os.environ.get('DWT_LSPR', '1')).strip() != '0':
+            try:
+                import lsp as _lsp_new
+                _t_lsp = time.time()
+                _lsp_smp = None
+                _lsp_nf = 0
+                _lsp_sf = None
+                try:
+                    if _lsp_new._LSP_FRAMES and int(n) > 1 and _lsp_pmap:
+                        _pm_l = dict(_lsp_pmap)
+                        _DBG_L = str(os.environ.get('DWT_LSPR_DEBUG','0')) in ('1','true','True')
+                        _cache_l = {}
+                        _pmap = {}
+                        try:
+                            for _r0, _d0, _fl0 in os.walk(str(getattr(p, 'photos', '') or '')):
+                                for _f0 in _fl0:
+                                    if _f0.lower().endswith('.xisf'):
+                                        _pmap[_f0] = os.path.join(_r0, _f0)
+                        except Exception:
+                            _pmap = {}
+
+                        def _lsp_smp(j, _fs=fs, _pm=_pm_l, _cc=_cache_l, _pmap=_pmap):
+                            j = int(j)
+                            if j in _cc:
+                                return _cc[j]
+                            _p6 = _pm.get(j)
+                            if _p6 is None:
+                                if _DBG_L:
+                                    try: log('[LSPR][debug] 无 p 表项 j=%d（键 %s）' % (j, sorted(_pm.keys())[:5]))
+                                    except Exception: pass
+                                return None
+                            # 父进程里 fs.frame() 在多进程后端下不可用（frame 数据在子进程/临时 memmap），
+                            # 直接读 memmap 视图即可：帧域验证只要「带内 vs 带外中位差」的相对量，
+                            # 曝光归一/天空常数平移都不影响该差值。
+                            _im = None
+                            try:
+                                _mmv = getattr(_fs, 'mm', None)
+                                if _mmv is not None:
+                                    _im = _mmv[j]
+                                else:
+                                    _arr = getattr(_fs, 'arrays', None)
+                                    if _arr is not None:
+                                        _im = _arr[j]
+                                    else:
+                                        # 叠加结束时 memmap 已删除、父进程不留帧：
+                                        # 帧域验证只读被测的那几帧（≤10），从原始 XISF 取。
+                                        _fnm = (list(getattr(_fs, 'names', None) or []))
+                                        _pth = _pmap.get(_fnm[j]) if j < len(_fnm) else None
+                                        if _pth:
+                                            from xisf_io import read_xisf as _rxf
+                                            _lst = _rxf(_pth)
+                                            _im = _lst[0].data if _lst else None
+                            except Exception as _e_fr:
+                                if _DBG_L:
+                                    try: log('[LSPR][debug] 读帧失败 j=%d %s: %s' % (j, type(_e_fr).__name__, _e_fr))
+                                    except Exception: pass
+                                _im = None
+                            if _im is None:
+                                return None
+                            # p6 = (p0,p1,p2,p3,p4,p5)，语义见 gpu_wgpu_cfa_fatom：
+                            #   X = p0*(gx+0.5) + p1*(gy+0.5) + p2
+                            _cc[j] = {'img': _im, 'p': _p6, 'k': 1.0}
+                            if _DBG_L and len(_cc) <= 3:
+                                try: log('[LSPR][debug] sampler j=%d img %s p=(%.4f,%.4f,%.2f,%.4f,%.4f,%.2f)' % (j, getattr(_im,'shape',None), _p6[0], _p6[1], _p6[2], _p6[3], _p6[4], _p6[5]))
+                                except Exception: pass
+                            return _cc[j]
+                        _lsp_nf = int(len(_pm_l))
+                        _lsp_sf = float(np.median(fs.sigma)) if fs.sigma is not None else None
+                        log('[LSPR] 帧域验证：p 表 %d 帧（%s）'
+                            % (_lsp_nf, _pmap_src or '来源未知'))
+                        if _DBG_L:
+                            try:
+                                log('[LSPR][debug] fs: shape=%s n=%d mm=%s arrays=%s path=%s exists=%s'
+                                    % (fs.shape, fs.n, 'None' if getattr(fs,'mm',None) is None else 'ok',
+                                       'None' if getattr(fs,'arrays',None) is None else 'ok',
+                                       getattr(fs,'path',None),
+                                       getattr(getattr(fs,'path',None),'exists',lambda: 'n/a')()))
+                            except Exception as _e_d:
+                                log('[LSPR][debug] fs dump 失败 %s' % _e_d)
+                except Exception as _e_lsp3:
+                    log('[LSPR] 帧域验证不可用（%s: %s），退回叠加域判据'
+                        % (type(_e_lsp3).__name__, _e_lsp3))
+                    _lsp_smp = None
+                _lspn, _lspx = _lsp_new.process_auto(Stk, logf=log, sampler=_lsp_smp,
+                                                     nframes=_lsp_nf, sig_frame=_lsp_sf)
+                log('[LSPR] 结构排异：检出并扣除 %d 条细长结构，改动 %d 像素'
+                    '（%.3f%%），用时 %.2fs'
+                    % (_lspn, _lspx, 100.0 * _lspx / float(max(1, Stk.size)), time.time() - _t_lsp))
+            except Exception as _e_lsp2:
+                log('[LSPR] 结构排异跳过（%s: %s）'
+                    % (type(_e_lsp2).__name__, _e_lsp2))
         # 成品有效性门禁：几乎全空的图不该写盘（否则用户拿到一张全黑图还收到"完成"）
         _fin = np.isfinite(Stk)
         _vfrac = float(np.count_nonzero(_fin)) / float(max(1, Stk.size))
@@ -4917,6 +5408,35 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
                     % (_sat, 100.0 * _sat / float(Stk.size)))
         except Exception:
             pass
+        # ---- --frame + --crop：画布就是参考栅格，裁剪 = 写盘前对数组切片。
+        #      裁剪框沿用非 frame 路径的口径（以 center 为中心，缺省画面中心），
+        #      只是坐标换到画布上；越界或画布不是参考栅格就直接报错，不静默出图。
+        if _frame_ref and int(crop or 0) > 0:
+            _cn = int(crop)
+            _chh, _cww = int(Stk.shape[0]), int(Stk.shape[1])
+            if _ref_wh is None or (_cww, _chh) != (int(_ref_wh[0]), int(_ref_wh[1])):
+                log(f'[裁剪] 画布 {_cww}×{_chh} 不是参考栅格 '
+                    f'{_ref_wh[0] if _ref_wh else "?"}×{_ref_wh[1] if _ref_wh else "?"}'
+                    f'（--frame 配准失败或未启用 --drizzle），拒绝按 --crop 切片出图')
+                raise SystemExit(2)
+            if _cn > min(_chh, _cww):
+                log(f'[裁剪] --crop {_cn} 超出参考画布 {_cww}×{_chh}，拒绝出图')
+                raise SystemExit(2)
+            if center is None:
+                _ccy, _ccx = _chh // 2, _cww // 2
+            else:
+                _ccy, _ccx = int(center[0]), int(center[1])
+            _chalf = _cn // 2
+            _cy0 = max(0, min(_ccy - _chalf, _chh - _cn))
+            _cx0 = max(0, min(_ccx - _chalf, _cww - _cn))
+            Stk = np.ascontiguousarray(Stk[_cy0:_cy0 + _cn, _cx0:_cx0 + _cn])
+            neff = np.ascontiguousarray(neff[_cy0:_cy0 + _cn, _cx0:_cx0 + _cn])
+            if cov_map is not None:
+                cov_map = np.ascontiguousarray(cov_map[_cy0:_cy0 + _cn, _cx0:_cx0 + _cn])
+            R = np.ascontiguousarray(R[_cy0:_cy0 + _cn, _cx0:_cx0 + _cn])
+            log(f'[裁剪] --frame 模式：画布 {_cww}×{_chh} → 切片 '
+                f'y {_cy0}..{_cy0 + _cn}  x {_cx0}..{_cx0 + _cn}'
+                f'（{_cn}×{_cn}，中心 {_ccx},{_ccy}）')
         save_linear_xisf(p_out, Stk, metas,
                          f'PWS A={A:g} B={B:g} rej_k={rej_k:g}',
                          diag={'A': A, 'B': B, 'RejK': rej_k, 'RejGate': rej_gate,
@@ -4926,6 +5446,7 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
                                'FwhmOutput': float(f_out),
                                'NeffMedian': float(np.median(neff)),
                                'SigmaFrameMedian': float(np.median(sig_out)),
+                               'LsprStruct': int(_lspn),
                                'SigmaSky': sky_sd})
         # 辅助数组（R 场 / N_eff / 覆盖）整幅各约 417 MB，三通道就要 1.25 GB。
         # 权重场页与评价页默认读 1/4 分辨率版本（每个约 26 MB，块平均，够看结构）；
@@ -4953,8 +5474,12 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
             if cov_map is not None:
                 np.save(out_dir / f'{stem}_ncov.npy', np.asarray(cov_map, np.float32))
             np.save(out_dir / f'{stem}_R.npy', R)
+        _wt = np.arange(n)
+        if _tdrop.any():
+            _wt = _wt[~_tdrop]
+            log(f'[输出] 权重表不含卫星拖尾帧（{len(_wt)}/{n} 行）')
         np.savetxt(out_dir / f'{stem}_weights.txt',
-                   np.column_stack([np.arange(n), fwhms, C, sig_out, S]),
+                   np.column_stack([_wt, fwhms[_wt], C[_wt], sig_out[_wt], S[_wt]]),
                    header='idx fwhm_px C_sharp sigma S_snr', comments='# ', fmt='%.6g')
         log(f'[输出] 逐帧权重表 {stem}_weights.txt / R 场与 N_eff 的 1/4 分辨率版 '
             f'{stem}_R_q4.npy、{stem}_neff_q4.npy'
@@ -5062,6 +5587,11 @@ def build_parser() -> argparse.ArgumentParser:
         default = getattr(base, prm.key)
         if prm.kind == 'check':
             ap.add_argument(flag, action='store_true', default=default, help=text)
+            if default is True:
+                # 默认开启的开关要给一个否定形式，否则命令行无法关掉
+                ap.add_argument('--no-' + flag.lstrip('-'), dest=prm.key,
+                                action='store_false', default=True,
+                                help='关闭「%s」' % prm.label)
         elif prm.kind == 'float':
             ap.add_argument(flag, type=float, default=default, help=text)
         elif prm.kind == 'int':

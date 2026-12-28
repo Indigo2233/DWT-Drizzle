@@ -474,7 +474,10 @@ fn stack_band(
                 let mut weight_sum = 0.0;
                 let mut weight_square_sum = 0.0;
                 for (column, sample) in row.iter().enumerate() {
-                    if sample.area == 0.0 || (apply && Some(column) != closest && bad[column]) {
+                    if sample.area == 0.0
+                        || !sample.value.is_finite()
+                        || (apply && Some(column) != closest && bad[column])
+                    {
                         continue;
                     }
                     let weight =
