@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::DrizzleConfig;
 use crate::frame::Frame;
 use crate::geometry::SimilarityTransform;
 use crate::pws::{FrameMetrics, estimate_noise, select_median};
@@ -173,6 +174,10 @@ pub struct WbppRunResult {
     pub chained_frames: usize,
     pub adjusted_frames: usize,
     pub sharp_reference_frames: usize,
+    #[serde(default)]
+    pub large_scale_structures: usize,
+    #[serde(default)]
+    pub large_scale_pixels: usize,
     pub warnings: Vec<String>,
 }
 
@@ -188,6 +193,14 @@ pub struct WbppOptions {
     pub sharp_weight: f32,
     pub rejection_sigma: f32,
     pub rejection_fraction: f32,
+    #[serde(default = "default_max_share")]
+    pub max_share: f32,
+    #[serde(default = "default_noise_normalized_rejection")]
+    pub noise_normalized_rejection: bool,
+    #[serde(default = "default_large_scale_rejection")]
+    pub large_scale_rejection: bool,
+    #[serde(default = "default_large_scale_frame_gate")]
+    pub large_scale_frame_gate: bool,
     pub drizzle_scale: f32,
     pub drizzle_pixfrac: f32,
     #[serde(default = "default_registration_stars")]
@@ -234,6 +247,10 @@ impl Default for WbppOptions {
             sharp_weight: 0.0,
             rejection_sigma: 3.5,
             rejection_fraction: 1.0 / 3.0,
+            max_share: default_max_share(),
+            noise_normalized_rejection: default_noise_normalized_rejection(),
+            large_scale_rejection: default_large_scale_rejection(),
+            large_scale_frame_gate: default_large_scale_frame_gate(),
             drizzle_scale: 2.0,
             drizzle_pixfrac: 1.0,
             registration_stars: default_registration_stars(),
@@ -255,7 +272,33 @@ impl Default for WbppOptions {
     }
 }
 
+impl WbppOptions {
+    fn drizzle_config(&self) -> DrizzleConfig {
+        DrizzleConfig {
+            scale: self.drizzle_scale,
+            pixfrac: self.drizzle_pixfrac,
+            ..DrizzleConfig::default()
+        }
+    }
+}
+
 fn default_allow_missing_xdrz() -> bool {
+    true
+}
+
+fn default_max_share() -> f32 {
+    0.25
+}
+
+fn default_noise_normalized_rejection() -> bool {
+    true
+}
+
+fn default_large_scale_rejection() -> bool {
+    true
+}
+
+fn default_large_scale_frame_gate() -> bool {
     true
 }
 
@@ -451,16 +494,11 @@ pub fn validate_request(request: &WbppCommand) -> Result<(), WbppError> {
             "WBPP request contains no frames".to_string(),
         ));
     }
-    if request.options.drizzle_scale <= 0.0 || !request.options.drizzle_scale.is_finite() {
-        return Err(WbppError::Message(
-            "drizzle_scale must be finite and positive".to_string(),
-        ));
-    }
-    if !(0.0..=1.0).contains(&request.options.drizzle_pixfrac) {
-        return Err(WbppError::Message(
-            "drizzle_pixfrac must be within [0, 1]".to_string(),
-        ));
-    }
+    request
+        .options
+        .drizzle_config()
+        .validate()
+        .map_err(|error| WbppError::Message(error.to_string()))?;
     let options = &request.options;
     if !(8..=4096).contains(&options.registration_stars)
         || !options.fwhm_max.is_finite()
@@ -488,9 +526,15 @@ pub fn validate_request(request: &WbppCommand) -> Result<(), WbppError> {
         sigma_multiplier: request.options.rejection_sigma,
         max_fraction: request.options.rejection_fraction,
         sky: 0.0,
+        ..crate::config::RejectionConfig::default()
     }
     .validate()
     .map_err(|error| WbppError::Message(error.to_string()))?;
+    if !options.max_share.is_finite() || !(0.0..1.0).contains(&options.max_share) {
+        return Err(WbppError::Message(
+            "invalid single-frame weight share cap".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -533,11 +577,20 @@ pub fn run_calibrated_pws_with_progress(
         ));
     }
     let frame_bytes = (shape.pixel_count() as u64).saturating_mul(4);
-    // Allow scratch storage for decoding and star detection alongside resident frames.
-    ensure_memory_available(
-        "loading calibrated frames",
-        frame_bytes.saturating_mul(enabled.len() as u64 + 3),
-    )?;
+    let resident_required = frame_bytes.saturating_mul(enabled.len() as u64 + 3);
+    let force_memory_map = std::env::var("DWT_FORCE_MMAP")
+        .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let mapped_frames = force_memory_map || !memory_budget_allows(resident_required);
+    if mapped_frames {
+        progress("Using memory-mapped frame storage", 0, 1);
+        ensure_memory_available(
+            "mapping calibrated frames with one-frame scratch space",
+            frame_bytes.saturating_mul(2),
+        )?;
+    } else {
+        // Allow scratch storage for decoding and star detection alongside resident frames.
+        ensure_memory_available("loading calibrated frames", resident_required)?;
+    }
 
     let mut seen_paths = std::collections::BTreeSet::new();
     let mut raster_paths = Vec::with_capacity(enabled.len());
@@ -575,15 +628,29 @@ pub fn run_calibrated_pws_with_progress(
     let mut measured_fwhm = Vec::with_capacity(input_count);
     let mut usable = Vec::with_capacity(input_count);
     let mut warnings = Vec::new();
+    if mapped_frames {
+        warnings.push(
+            "Low-memory mode: calibrated frames are memory-mapped; expect additional disk I/O."
+                .to_string(),
+        );
+        progress("Using memory-mapped frame storage", 1, 1);
+    }
     progress("Reading and measuring frames", 0, input_count);
     for (index, (frame, raster_path)) in enabled.iter().zip(&raster_paths).enumerate() {
-        let mut pixels = read_f32_le(raster_path, shape.pixel_count())?;
         let exposure_scale = median_exposure / positive(frame.exposure).unwrap_or(median_exposure);
-        for pixel in &mut pixels {
-            *pixel *= exposure_scale;
-        }
-        let raster = Frame::new(shape.width, shape.height, pixels)
-            .map_err(|error| WbppError::Message(error.to_string()))?;
+        let raster = if mapped_frames {
+            let mut mapped = Frame::mapped_f32(shape.width, shape.height, raster_path)
+                .map_err(|error| WbppError::Message(error.to_string()))?;
+            mapped.set_scale(exposure_scale);
+            mapped
+        } else {
+            let mut pixels = read_f32_le(raster_path, shape.pixel_count())?;
+            for pixel in &mut pixels {
+                *pixel *= exposure_scale;
+            }
+            Frame::new(shape.width, shape.height, pixels)
+                .map_err(|error| WbppError::Message(error.to_string()))?
+        };
         let stars = detect_stars(&raster, registration)
             .map_err(|error| WbppError::Message(error.to_string()))?;
         // The WBPP PSF measurement is less sensitive to isolated pixel peaks
@@ -626,6 +693,7 @@ pub fn run_calibrated_pws_with_progress(
         snr_clip: request.options.snr_clip,
         flux_power: request.options.flux_power,
         sharp_weight: request.options.sharp_weight,
+        max_share: request.options.max_share,
     };
     let seeds: Vec<_> = usable
         .iter()
@@ -697,7 +765,6 @@ pub fn run_calibrated_pws_with_progress(
         }
     }
     let trail_stars = trail_reference_stars(&catalogs[reference_index]);
-    let mut image_reference_index = reference_index;
     let mut quality_rejected_frames = 0;
     if request.options.auto_reject_frames
         && usable
@@ -744,38 +811,73 @@ pub fn run_calibrated_pws_with_progress(
                 fraction * 100.0
             ));
         }
-        if quality_rejected_frames > 0 {
-            image_reference_index = if transforms[reference_index].is_some() {
-                transforms[..reference_index].iter().flatten().count()
-            } else {
-                0
-            };
-            let retained: Vec<_> = transforms.iter().map(Option::is_some).collect();
-            retain_frames(&mut frames, &retained);
-            retain_frames(&mut catalogs, &retained);
-            retain_frames(&mut metrics, &retained);
-            retain_frames(&mut measured_fwhm, &retained);
-            retain_frames(&mut transforms, &retained);
-            retain_frames(&mut corrections, &retained);
-        }
         progress("Checking frame throughput", 1, 1);
     }
-    let mut registered_fwhm: Vec<_> = measured_fwhm
-        .iter()
-        .zip(&transforms)
-        .filter_map(|(fwhm, transform)| transform.and(*fwhm))
-        .collect();
+    if request.options.auto_reject_frames {
+        progress("Checking frame trailing", 0, 1);
+        let elongations: Vec<_> = usable
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                let transform = transforms[index]?;
+                let pairs = match_stars(
+                    &trail_stars,
+                    &catalogs[index],
+                    transform,
+                    registration.match_radius,
+                );
+                let positions = pairs.into_iter().map(|(star_index, _)| {
+                    let star = &catalogs[index][star_index];
+                    (star.x as usize, star.y as usize)
+                });
+                quality::trail_elongation(&frames[index], positions)
+            })
+            .collect();
+        let outliers = quality::trail_outliers(&elongations);
+        quality_rejected_frames += outliers.len();
+        for (index, elongation, limit) in outliers {
+            transforms[index] = None;
+            warnings.push(format!(
+                "Skipping {}: trailed stars had axis ratio {:.2}, above limit {:.2}",
+                usable[index].source.display(),
+                elongation,
+                limit
+            ));
+        }
+        progress("Checking frame trailing", 1, 1);
+    }
+    let mut image_reference_index = reference_index;
+    if transforms.iter().any(Option::is_none) {
+        image_reference_index = if transforms[reference_index].is_some() {
+            transforms[..reference_index].iter().flatten().count()
+        } else {
+            0
+        };
+        let retained: Vec<_> = transforms.iter().map(Option::is_some).collect();
+        retain_frames(&mut frames, &retained);
+        retain_frames(&mut catalogs, &retained);
+        retain_frames(&mut metrics, &retained);
+        retain_frames(&mut measured_fwhm, &retained);
+        retain_frames(&mut transforms, &retained);
+        retain_frames(&mut corrections, &retained);
+    }
+    let mut registered_fwhm: Vec<_> = measured_fwhm.iter().flatten().copied().collect();
     let median_fwhm = select_median(&mut registered_fwhm).unwrap_or(1.0);
     for (metric, measured) in metrics.iter_mut().zip(measured_fwhm) {
         metric.fwhm = measured.unwrap_or(median_fwhm);
     }
     let weights = crate::pws::derive_pws_weights(metrics.as_slice(), config)
         .map_err(|error| WbppError::Message(error.to_string()))?;
-    let output_scale = f64::from(request.options.drizzle_scale);
-    let output_plan =
-        crate::drizzle::plan_similarity_canvas(shape, transforms.as_slice(), output_scale, 1.0)
-            .and_then(|plan| crate::drizzle::pad_canvas_for_field(plan, &corrections))
-            .map_err(|error| WbppError::Message(error.to_string()))?;
+    let drizzle = request.options.drizzle_config();
+    let output_scale = f64::from(drizzle.scale);
+    let output_plan = crate::drizzle::plan_similarity_canvas(
+        shape,
+        transforms.as_slice(),
+        output_scale,
+        f64::from(drizzle.margin),
+    )
+    .and_then(|plan| crate::drizzle::pad_canvas_for_field(plan, &corrections))
+    .map_err(|error| WbppError::Message(error.to_string()))?;
     let output_shape = crate::frame::ImageShape::new(output_plan.width, output_plan.height)
         .map_err(|error| WbppError::Message(error.to_string()))?;
     // The reference, R-field filters, integration image, and diagnostic arrays
@@ -785,11 +887,6 @@ pub fn run_calibrated_pws_with_progress(
         "allocating the Drizzle canvas",
         (output_shape.pixel_count() as u64).saturating_mul(32),
     )?;
-    let drizzle = crate::config::DrizzleConfig {
-        scale: output_scale as f32,
-        pixfrac: request.options.drizzle_pixfrac,
-        margin: 1.0,
-    };
     let mut sharp_frames: Vec<_> = transforms
         .iter()
         .enumerate()
@@ -801,6 +898,9 @@ pub fn run_calibrated_pws_with_progress(
         count => count,
     };
     sharp_frames.truncate(sharp_count);
+    progress("Matching input backgrounds", 0, 1);
+    let sky = match_sky_levels(&mut frames, &transforms).unwrap_or_default();
+    progress("Matching input backgrounds", 1, 1);
     let reference_for_r = crate::drizzle::stack_sharp_reference(
         &frames,
         &sharp_frames,
@@ -857,13 +957,7 @@ pub fn run_calibrated_pws_with_progress(
     progress("Measuring reference and building R field", 1, 1);
     drop(reference_for_r);
     let region_scores = region_field.pixels();
-    let mut sky_samples: Vec<_> = frames[image_reference_index]
-        .pixels()
-        .iter()
-        .step_by(13)
-        .copied()
-        .filter(|pixel| pixel.is_finite())
-        .collect();
+    let frame_noise: Vec<f32> = metrics.iter().map(|metric| metric.noise).collect();
     let result = crate::drizzle::stack_winsorized(
         crate::backend::SimilarityDrizzleRequest {
             frames: &frames,
@@ -876,8 +970,12 @@ pub fn run_calibrated_pws_with_progress(
         crate::config::RejectionConfig {
             sigma_multiplier: request.options.rejection_sigma,
             max_fraction: request.options.rejection_fraction,
-            sky: select_median(&mut sky_samples).unwrap_or(0.0),
+            sky,
+            noise_normalized: request.options.noise_normalized_rejection,
+            large_scale: request.options.large_scale_rejection,
+            large_scale_frame_gate: request.options.large_scale_frame_gate,
         },
+        Some(frame_noise.as_slice()),
         request.options.stack_workers,
         &corrections,
         |done, total| progress("Drizzle stacking (rows)", done, total),
@@ -955,8 +1053,46 @@ pub fn run_calibrated_pws_with_progress(
         chained_frames: registration_counts.chained,
         adjusted_frames: registration_counts.adjusted,
         sharp_reference_frames: sharp_frames.len(),
+        large_scale_structures: result.large_scale_structures,
+        large_scale_pixels: result.large_scale_pixels,
         warnings,
     })
+}
+
+/// Keep spatial PWS weighting from selecting a different sky level around stars.
+fn match_sky_levels(
+    frames: &mut [Frame],
+    transforms: &[Option<SimilarityTransform>],
+) -> Option<f32> {
+    const SAMPLE_COUNT: usize = 65_536;
+    let mut samples = Vec::with_capacity(SAMPLE_COUNT);
+    let levels: Vec<_> = frames
+        .iter()
+        .zip(transforms)
+        .map(|(frame, transform)| {
+            (*transform)?;
+            samples.clear();
+            let pixel_count = frame.shape().pixel_count();
+            let stride = pixel_count.div_ceil(SAMPLE_COUNT) | 1;
+            for index in (0..pixel_count).step_by(stride) {
+                let value = frame.value_at(index);
+                if value.is_finite() {
+                    samples.push(value);
+                }
+            }
+            select_median(&mut samples)
+        })
+        .collect();
+    let sky = select_median(&mut levels.iter().flatten().copied().collect::<Vec<_>>())?;
+    for (frame, level) in frames.iter_mut().zip(levels) {
+        if let Some(level) = level {
+            let offset = sky - level;
+            if offset != 0.0 {
+                frame.add_offset(offset);
+            }
+        }
+    }
+    Some(sky)
 }
 
 fn retain_frames<T>(frames: &mut Vec<T>, retained: &[bool]) {
@@ -969,22 +1105,27 @@ fn retain_frames<T>(frames: &mut Vec<T>, retained: &[bool]) {
 }
 
 fn trail_reference_stars(catalog: &[Star]) -> Vec<Star> {
-    let peak_limit = catalog.first().map_or(0.0, |star| 0.8 * star.peak);
-    catalog
-        .iter()
-        .enumerate()
-        .filter(|&(index, star)| {
-            star.peak < peak_limit
-                && catalog.iter().enumerate().all(|(other, candidate)| {
-                    index == other
-                        || candidate.peak >= peak_limit
-                        || (star.x - candidate.x).powi(2) + (star.y - candidate.y).powi(2)
-                            >= 25.0_f64.powi(2)
-                })
-        })
-        .take(120)
-        .map(|(_, star)| *star)
-        .collect()
+    const SEPARATION_SQUARED: f64 = 25.0 * 25.0;
+    let bright_count = catalog.len().div_ceil(10);
+    let (bright, candidates) = catalog.split_at(bright_count);
+    let mut selected = Vec::with_capacity(120);
+    for star in candidates {
+        if bright.iter().any(|other| {
+            (star.x - other.x).powi(2) + (star.y - other.y).powi(2) < SEPARATION_SQUARED
+        }) {
+            continue;
+        }
+        if selected.iter().any(|other: &Star| {
+            (star.x - other.x).powi(2) + (star.y - other.y).powi(2) < SEPARATION_SQUARED
+        }) {
+            continue;
+        }
+        selected.push(*star);
+        if selected.len() == 120 {
+            break;
+        }
+    }
+    selected
 }
 
 fn reference_candidates(
@@ -1161,8 +1302,14 @@ fn read_f32_le(path: &Path, pixel_count: usize) -> Result<Vec<f32>, WbppError> {
             expected_bytes
         )));
     }
-    let mut bytes = Vec::with_capacity(expected_bytes);
-    file.read_to_end(&mut bytes)?;
+    let mut bytes = vec![0; expected_bytes];
+    file.read_exact(&mut bytes)?;
+    if file.read(&mut [0])? != 0 {
+        return Err(WbppError::Message(format!(
+            "{} grew while reading the raster",
+            path.display()
+        )));
+    }
     let mut values = Vec::with_capacity(pixel_count);
     for chunk in bytes.chunks_exact(4) {
         values.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
@@ -1188,18 +1335,86 @@ fn write_le(path: &Path, values: impl Iterator<Item = [u8; 4]>) -> Result<(), Wb
 }
 
 fn ensure_memory_available(phase: &str, required: u64) -> Result<(), WbppError> {
-    let mut system = sysinfo::System::new();
-    system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
-    check_memory_budget(phase, required, system.available_memory())
+    let memory = system_memory_budget();
+    check_memory_budget(
+        phase,
+        required,
+        memory.physical_available,
+        memory.commit_available,
+        memory.commit_is_exact,
+    )
 }
 
-fn check_memory_budget(phase: &str, required: u64, available: u64) -> Result<(), WbppError> {
-    if available > 0 && required > available - available / 8 {
+fn memory_budget_allows(required: u64) -> bool {
+    let memory = system_memory_budget();
+    // Keep all input frames resident only when physical RAM can hold them.
+    // Commit headroom may include a page file and is unsuitable for that choice.
+    let available = memory.physical_available;
+    available > 0 && required <= available - available / 8
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SystemMemoryBudget {
+    physical_available: u64,
+    commit_available: u64,
+    commit_is_exact: bool,
+}
+
+impl SystemMemoryBudget {
+    fn allocation_limit(self) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            if self.commit_is_exact {
+                Some(self.commit_available)
+            } else if self.physical_available == 0 && self.commit_available == 0 {
+                None
+            } else {
+                Some(self.physical_available.max(self.commit_available))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            (self.physical_available > 0).then_some(self.physical_available)
+        }
+    }
+}
+
+fn system_memory_budget() -> SystemMemoryBudget {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram().with_swap());
+    SystemMemoryBudget {
+        physical_available: system.available_memory(),
+        // On Windows, sysinfo derives free_swap from the system commit limit
+        // and commit charge. It is the memory that new virtual allocations can
+        // still commit once the page file is in use. Before that point it only
+        // reports page-file capacity, so callers fall back to physical memory.
+        commit_available: system.free_swap(),
+        commit_is_exact: system.total_swap() > 0 && system.used_swap() > 0,
+    }
+}
+
+fn check_memory_budget(
+    phase: &str,
+    required: u64,
+    physical_available: u64,
+    commit_available: u64,
+    commit_is_exact: bool,
+) -> Result<(), WbppError> {
+    let memory = SystemMemoryBudget {
+        physical_available,
+        commit_available,
+        commit_is_exact,
+    };
+    if memory
+        .allocation_limit()
+        .is_some_and(|available| required > available - available / 8)
+    {
         const GIB: f64 = 1_073_741_824.0;
         return Err(WbppError::Message(format!(
-            "Insufficient memory for {phase}: estimated {:.2} GiB, {:.2} GiB currently available. Reduce the light group size or Drizzle scale.",
+            "Insufficient memory for {phase}: estimated {:.2} GiB, {:.2} GiB physical and {:.2} GiB commit memory available. Reduce the light group size or Drizzle scale.",
             required as f64 / GIB,
-            available as f64 / GIB,
+            physical_available as f64 / GIB,
+            commit_available as f64 / GIB,
         )));
     }
     Ok(())
@@ -1225,9 +1440,62 @@ mod tests {
     #[test]
     fn memory_budget_reserves_headroom() {
         const GIB: u64 = 1 << 30;
-        assert!(check_memory_budget("test allocation", 7 * GIB, 8 * GIB).is_ok());
-        assert!(check_memory_budget("test allocation", 7 * GIB + 1, 8 * GIB).is_err());
-        assert!(check_memory_budget("test allocation", GIB, 0).is_ok());
+        assert!(check_memory_budget("test allocation", 7 * GIB, 8 * GIB, 0, false).is_ok());
+        assert!(check_memory_budget("test allocation", 7 * GIB + 1, 8 * GIB, 0, false).is_err());
+        assert!(check_memory_budget("test allocation", GIB, 0, 0, false).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn memory_budget_uses_windows_commit_headroom() {
+        const GIB: u64 = 1 << 30;
+        assert!(check_memory_budget("test allocation", 2 * GIB, GIB, 8 * GIB, false).is_ok());
+        assert!(check_memory_budget("test allocation", 2 * GIB, 8 * GIB, GIB, false).is_ok());
+        assert!(check_memory_budget("test allocation", 2 * GIB, 8 * GIB, GIB, true).is_err());
+        assert!(check_memory_budget("test allocation", GIB, 8 * GIB, 0, true).is_err());
+        assert!(check_memory_budget("test allocation", 8 * GIB, 8 * GIB, GIB, true).is_err());
+    }
+
+    #[test]
+    fn trail_reference_stars_follow_flux_order() {
+        let mut catalog: Vec<_> = (0..100)
+            .map(|index| Star {
+                x: f64::from(index % 10) * 40.0 + 50.0,
+                y: f64::from(index / 10) * 40.0 + 50.0,
+                peak: 1.0,
+            })
+            .collect();
+        catalog[0].peak = 0.1;
+        let selected = trail_reference_stars(&catalog);
+        assert!(selected.len() >= 20);
+        assert!(
+            selected
+                .iter()
+                .all(|star| (star.x - catalog[0].x).hypot(star.y - catalog[0].y) >= 25.0)
+        );
+        assert_eq!(
+            catalog.iter().map(|star| star.peak).fold(0.0, f64::max),
+            1.0
+        );
+    }
+
+    #[test]
+    fn legacy_options_receive_new_rejection_defaults() {
+        let mut value = serde_json::to_value(WbppOptions::default()).expect("options");
+        let object = value.as_object_mut().expect("object");
+        for key in [
+            "max_share",
+            "noise_normalized_rejection",
+            "large_scale_rejection",
+            "large_scale_frame_gate",
+        ] {
+            object.remove(key);
+        }
+        let parsed: WbppOptions = serde_json::from_value(value).expect("legacy options");
+        assert_eq!(parsed.max_share, 0.25);
+        assert!(parsed.noise_normalized_rejection);
+        assert!(parsed.large_scale_rejection);
+        assert!(parsed.large_scale_frame_gate);
     }
 
     #[test]
@@ -1247,6 +1515,26 @@ mod tests {
             xml_attribute(text, "ReferenceGeometry", "width").expect("width"),
             "1024"
         );
+    }
+
+    #[test]
+    fn matches_only_integrated_backgrounds_and_preserves_star_signal() {
+        let mut frames = [
+            Frame::new(3, 2, vec![0.125, 0.125, 0.125, 0.375, 0.125, f32::NAN]).unwrap(),
+            Frame::new(3, 2, vec![0.25, 0.25, 0.25, 0.5, 0.25, f32::NAN]).unwrap(),
+            Frame::filled(3, 2, 0.0).unwrap(),
+        ];
+        let registered = Some(SimilarityTransform::identity());
+        let sky = match_sky_levels(&mut frames, &[registered, registered, None]);
+        assert_eq!(sky, Some(0.1875));
+        for frame in &frames[..2] {
+            assert_eq!(
+                frame.pixels()[..5],
+                [0.1875, 0.1875, 0.1875, 0.4375, 0.1875]
+            );
+            assert!(frame.pixels()[5].is_nan());
+        }
+        assert_eq!(frames[2].pixels(), &[0.0; 6]);
     }
 
     #[test]
@@ -1355,11 +1643,13 @@ mod tests {
             render_star_field(256, 256, &base).pixels(),
         )
         .expect("write reference");
-        write_f32_le(
-            &rasters.join("b.f32le"),
-            render_star_field(256, 256, &frame_points).pixels(),
-        )
-        .expect("write frame");
+        let shifted_field = render_star_field(256, 256, &frame_points);
+        let shifted_pixels: Vec<_> = shifted_field
+            .pixels()
+            .iter()
+            .map(|value| value + 0.02)
+            .collect();
+        write_f32_le(&rasters.join("b.f32le"), &shifted_pixels).expect("write frame");
         let mut request = WbppCommand {
             schema: "dwt-wbpp-command/1".to_string(),
             source: "test".to_string(),
@@ -1388,7 +1678,7 @@ mod tests {
                     xdrz: None,
                     has_xdrz: false,
                     fwhm: Some(2.8),
-                    noise: Some(1.0),
+                    noise: Some(8.0),
                     signal: Some(1.0),
                     exposure: Some(10.0),
                     observation_timestamp_ms: None,
@@ -1409,18 +1699,62 @@ mod tests {
                 ..WbppOptions::default()
             },
         };
+        request.options.drizzle_pixfrac = 0.0;
+        assert!(
+            validate_request(&request)
+                .expect_err("zero pixfrac must be rejected")
+                .to_string()
+                .contains("pixfrac")
+        );
+        request.options.drizzle_pixfrac = 1.0;
         let result = run_calibrated_pws(&request).expect("run calibrated PWS");
         assert_eq!(result.frame_count, 2);
         assert_eq!(result.registered_frames, 2);
         assert_eq!(result.xdrz_transforms, 0);
         assert_eq!(result.sharp_reference_frames, 2);
-        assert!(result.warnings.is_empty());
+        assert!(
+            result
+                .warnings
+                .iter()
+                .all(|warning| warning.starts_with("Low-memory mode"))
+        );
         let output = read_f32_le(
             &result.output_raster,
             result.raster_shape[0] * result.raster_shape[1],
         )
         .expect("read output");
         assert!(output.iter().any(|value| *value > 1.0));
+
+        let failed_raster = request.raster.directory.join("no-stars.f32le");
+        write_f32_le(&failed_raster, &vec![0.01; 256 * 256]).expect("write starless frame");
+        let mut failed_frame = request.frames[1].clone();
+        failed_frame.source = PathBuf::from("no-stars.xisf");
+        failed_frame.raster = Some(failed_raster);
+        failed_frame.noise = Some(20.0);
+        request.frames.insert(1, failed_frame);
+        request.output_directory = root.join("with-unregistered");
+        let with_failed = run_calibrated_pws(&request).expect("run with unregistered frame");
+        assert_eq!(with_failed.frame_count, 3);
+        assert_eq!(with_failed.registered_frames, 2);
+        assert_eq!(with_failed.integrated_frames, 2);
+        assert!(
+            with_failed.warnings.iter().any(
+                |warning| warning.contains("no-stars.xisf: registration could not be verified")
+            )
+        );
+        for (actual, expected) in [
+            (&with_failed.output_raster, &result.output_raster),
+            (&with_failed.output_neff, &result.output_neff),
+            (&with_failed.output_coverage, &result.output_coverage),
+        ] {
+            assert!(
+                fs::read(actual).expect("read run with unregistered frame")
+                    == fs::read(expected).expect("read two-frame run"),
+                "unregistered frame changed {}",
+                actual.display()
+            );
+        }
+        request.frames.remove(1);
 
         request.frames[1].fwhm = Some(4.0);
         request.options.registration_stars = 120;

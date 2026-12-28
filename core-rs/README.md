@@ -11,8 +11,11 @@ Winsorized rejection, and per-frame effective depth.
 
 The WBPP path follows the 2.7.102-D defaults for throughput weighting
 (`flux_power = 0`) and detail-region noise weighting (`detail_snr = 0`).
-It uses the upstream stride-two noise estimator and Winsorized scale on
-64×64 output tiles. Rust measures FWHM from stellar half-maximum profiles.
+It uses the upstream stride-two noise estimator and Winsorized scale,
+per-frame noise normalization, a single-frame share cap, sky-region one-sided
+rejection, and band-level P99.9 detail allowances. A post-stack large-scale
+structure rejection pass handles residual straight trails. Rust measures FWHM
+from stellar half-maximum profiles.
 The registration uses subpixel star positions, full-catalog verification,
 triangle matching, and neighbor-frame adjustment. The region field uses the
 median of the sharpest registered frames on the Drizzle grid.
@@ -32,6 +35,7 @@ core-rs/
     src/backend.rs    backend trait and request types
     src/config.rs     algorithm parameters
     src/drizzle.rs    similarity-transform canvas and drop accumulation
+    src/drizzle/lsp.rs large-scale straight-structure rejection
     src/frame.rs      owned image buffer
     src/geometry.rs   similarity transforms and XDRZ inversion
     src/pws.rs        PWS weights and aligned stacking

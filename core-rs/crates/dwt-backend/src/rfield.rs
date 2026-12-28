@@ -385,7 +385,7 @@ pub(crate) fn measure_trail_variance(
                 (x - half..=x + half).map(move |column| {
                     let dx = column as f64 - x as f64;
                     let dy = row as f64 - y as f64;
-                    let value = frame.pixels()[row * frame.width() + column];
+                    let value = frame.value_at(row * frame.width() + column);
                     (dx, dy, dx * dx + dy * dy, value)
                 })
             })

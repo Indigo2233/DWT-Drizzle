@@ -46,6 +46,10 @@ class PwsParams:
     # ---- 标准 ----
     A: float = 20.0
     rej_k: float = 3.5
+    local_snr: bool = False
+    local_snr_grid: int = 8
+    bg_tiles: bool = False
+    ln_xnml: bool = False
     snr_clip: float = 3.0
     detail_snr: float = 0.0
     limit: int = 0
@@ -96,6 +100,8 @@ class PwsParams:
 
 
     two_pass: int = 0
+    cache: bool = True        # 复用跨运行的配准结果（素材/几何没变时跳过测位移）
+    cache_dir: str = ''       # 空=用户目录/.dwt-cache；也可 DWT_CACHE_DIR
 
     psf_target: float = 50.0
     rej_gate: float = 1 / 3
@@ -149,6 +155,18 @@ PARAMS: Tuple[Param, ...] = (
           '20 更锐但权重更集中；10 更干净；'
           '30 更锐：星点再细 0.1~0.3px，但天空噪声涨 6~7%、细节区等效帧数掉到 4 以下。',
           lo=1.0, hi=60.0, step=0.5, dec=1),
+    Param('local_snr', '局部噪声权重（逐帧×分块）', 'bool', '高级',
+          '按每帧自己的背景梯度把视场分块估天空，亮格自动少用被月光/光害污染的帧',
+          '默认关。天空均匀时没用；有月晕、光害梯度、薄云不均匀时再开（本模式走 CPU 叠加）。'),
+    Param('local_snr_grid', '局部分块格数', 'int', '高级',
+          '网格边长：8 表示 8×8=64 块',
+          '默认 8。格太细会被星云结构污染，格太粗救不了局部污染；4~12 实用。'),
+    Param('bg_tiles', '实测块中位背景（LN 风格）', 'bool', '高级',
+          '用每帧 32px 块中位测出的背景场代替一/二阶多项式，吃得住月光、薄云这类不规则大尺度梯度',
+          '默认关。多项式跟不上的强梯度/云影时开；平滑星云场别开（会把大尺度结构当背景减掉）。'),
+    Param('ln_xnml', '使用 WBPP 的 LN 模型（*.xnml）', 'bool', '高级',
+          '读取 PI/WBPP 每帧的 LocalNormalization 模型（同名 .xnml），把该帧背景拉到参考帧水平',
+          '默认关。素材是 WBPP registered 且带 .xnml 时开；开了会自动关闭本程序的背景梯度拟合（bgdeg=0）。'),
     Param('snr_clip', '噪声离群限幅', 'float', '高级',
           'S 权重（按帧噪声逆方差）的限幅倍数，防止个别异常干净的帧独占权重',
           'S = σ_中位/σ_i 会被限在 [1/K, K]。K=3 表示单帧最多 9 倍权重；'
@@ -386,6 +404,14 @@ PARAMS: Tuple[Param, ...] = (
           choices=(('winsorized（推荐）', 'winsor'), ('中位绝对偏差（旧）', 'mad'),
                    ('平均绝对偏差（最快）', 'fast'), ('广义 ESD（Rosner）', 'esd'))),
 
+    Param('cache', '复用配准缓存', 'bool', '高级',
+          '把上次的帧间位移存起来；素材、裁剪、参考帧没变时第二次起直接复用',
+          '同素材反复调 A / 排异 k / 吞吐权重时，读帧后那几步「测位移」纯属重复。'
+          '默认开启；换素材、换裁剪、换参考帧会自动失效重测。关掉可强制重测'),
+    Param('cache_dir', '缓存目录', 'str', '高级',
+          '存配准结果的位置',
+          '留空＝用户目录下的 .dwt-cache；也可以设环境变量 DWT_CACHE_DIR。'
+          '缓存只是 npz，删掉无影响'),
     Param('two_pass', '两遍加权（局部锐度）', 'choice', '高级',
 
           '第一遍叠一张，再按 64px 块量出每帧的局部锐度，第二遍带上这份权重场重叠',

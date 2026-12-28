@@ -53,6 +53,7 @@ fn pws_weight_matches_reference_formula() -> BackendResult<()> {
         snr_clip: 3.0,
         flux_power: 2.0,
         sharp_weight: 0.5,
+        max_share: 0.0,
     };
     let weights = derive_pws_weights(metrics.as_slice(), config)?;
 
@@ -90,6 +91,112 @@ fn pws_weight_matches_reference_formula() -> BackendResult<()> {
 }
 
 #[test]
+fn pws_share_cap_limits_a_dominant_frame() -> BackendResult<()> {
+    let metrics = [
+        FrameMetrics {
+            noise: 1.0,
+            fwhm: 1.0,
+            flux: Some(1.0),
+        },
+        FrameMetrics {
+            noise: 1.0,
+            fwhm: 2.0,
+            flux: Some(1.0),
+        },
+        FrameMetrics {
+            noise: 1.0,
+            fwhm: 2.0,
+            flux: Some(1.0),
+        },
+        FrameMetrics {
+            noise: 1.0,
+            fwhm: 2.0,
+            flux: Some(1.0),
+        },
+        FrameMetrics {
+            noise: 1.0,
+            fwhm: 2.0,
+            flux: Some(1.0),
+        },
+    ];
+    let capped = derive_pws_weights(metrics.as_slice(), PwsConfig::default())?;
+    let detail = capped.normalized_weights_at(1.0)?;
+    let total: f64 = detail.iter().sum();
+    assert!(detail.iter().all(|weight| *weight / total <= 0.25001));
+    assert!(detail.iter().all(|weight| *weight > 0.0));
+
+    let uncapped = derive_pws_weights(
+        metrics.as_slice(),
+        PwsConfig {
+            max_share: 0.0,
+            ..PwsConfig::default()
+        },
+    )?;
+    let detail_uncapped = uncapped.normalized_weights_at(1.0)?;
+    let total_uncapped: f64 = detail_uncapped.iter().sum();
+    assert!(
+        detail_uncapped
+            .iter()
+            .map(|weight| *weight / total_uncapped)
+            .fold(0.0_f64, f64::max)
+            > 0.99
+    );
+    Ok(())
+}
+
+#[test]
+fn aligned_detail_allowance_is_not_double_normalized() -> BackendResult<()> {
+    const FRAMES: usize = 7;
+    let width = 64;
+    let height = 64;
+    let mut frames = Vec::with_capacity(FRAMES);
+    for frame_index in 0..FRAMES {
+        let mut pixels = vec![2.0_f32; width * height];
+        for index in (frame_index..pixels.len()).step_by(FRAMES) {
+            pixels[index] = if (index / FRAMES) % 2 == 0 { 2.5 } else { 2.4 };
+        }
+        frames.push(Frame::new(width, height, pixels)?);
+    }
+    let metrics = [FrameMetrics {
+        noise: 1.0,
+        fwhm: 1.0,
+        flux: Some(1.0),
+    }; FRAMES];
+    let weights = derive_pws_weights(metrics.as_slice(), PwsConfig::default())?;
+    let regions = vec![1.0_f32; width * height];
+    let rejection = RejectionConfig {
+        sigma_multiplier: 3.5,
+        max_fraction: 1.0 / 3.0,
+        sky: 1.0,
+        noise_normalized: true,
+        large_scale: false,
+        large_scale_frame_gate: false,
+    };
+    let unit_noise = [1.0_f32; FRAMES];
+    let large_noise = [10.0_f32; FRAMES];
+    let unit = RustBackend.stack_aligned(AlignedStackRequest {
+        frames: frames.as_slice(),
+        region_scores: regions.as_slice(),
+        weights: &weights,
+        rejection,
+        frame_noise: Some(&unit_noise),
+    })?;
+    let scaled = RustBackend.stack_aligned(AlignedStackRequest {
+        frames: frames.as_slice(),
+        region_scores: regions.as_slice(),
+        weights: &weights,
+        rejection,
+        frame_noise: Some(&large_noise),
+    })?;
+    assert_eq!(unit.coverage[0], FRAMES as u32);
+    assert_eq!(scaled.coverage[0], FRAMES as u32);
+    assert_eq!(unit.coverage[7], FRAMES as u32);
+    assert_eq!(scaled.coverage[7], FRAMES as u32);
+    assert!((unit.image.pixels()[0] - scaled.image.pixels()[0]).abs() < 1.0e-5);
+    Ok(())
+}
+
+#[test]
 fn aligned_stack_averages_equal_quality_frames() -> BackendResult<()> {
     let frames = [uniform_frame(2, 2, 10.0)?, uniform_frame(2, 2, 12.0)?];
     let metrics = [
@@ -111,6 +218,7 @@ fn aligned_stack_averages_equal_quality_frames() -> BackendResult<()> {
         region_scores: region.as_slice(),
         weights: &weights,
         rejection: RejectionConfig::default(),
+        frame_noise: None,
     })?;
     for value in result.image.pixels() {
         assert!((*value - 11.0).abs() < RELATIVE_TOLERANCE as f32);
@@ -141,6 +249,7 @@ fn aligned_stack_rejects_a_single_outlier() -> BackendResult<()> {
         region_scores: region.as_slice(),
         weights: &weights,
         rejection: RejectionConfig::default(),
+        frame_noise: None,
     })?;
     for value in result.image.pixels() {
         assert!((*value - 10.0).abs() < RELATIVE_TOLERANCE as f32);
@@ -172,6 +281,7 @@ fn aligned_stack_keeps_real_detail_variation() -> BackendResult<()> {
         region_scores: region.as_slice(),
         weights: &weights,
         rejection: RejectionConfig::default(),
+        frame_noise: None,
     })?;
     let value = result.image.pixels()[0];
     assert!(value > 10.0 && value < 14.0);

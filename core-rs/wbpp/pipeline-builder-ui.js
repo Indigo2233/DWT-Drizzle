@@ -13,6 +13,10 @@
       let drizzle;
       let autoReject;
       let fieldCorrection;
+      let autoCrop;
+      let autoUpdate;
+      let noiseNormalized;
+      let largeScaleRejection;
       let pages = [ "Stack", "PWS", "R field" ];
       for ( let pageIndex = 0; pageIndex < pages.length; ++pageIndex )
       {
@@ -64,9 +68,30 @@
             switches.add( seeds );
             switches.addStretch();
             page.sizer.add( switches );
+
+            autoCrop = new CheckBox( page );
+            autoCrop.text = "Autocrop with coverage mask";
+            autoCrop.toolTip = "Intersect the valid coverage masks of channels sharing a reference, then save the largest common rectangle with a crop_mask subimage.";
+            autoCrop.checked = config.autoCrop;
+            let cropCoverage = numericFields.find( entry => entry.field.key == "autoCropCoverage" );
+            let updateCropCoverage = checked => cropCoverage.edit.enabled = checked;
+            autoCrop.onCheck = updateCropCoverage;
+            updateCropCoverage( autoCrop.checked );
+
+            autoUpdate = new CheckBox( page );
+            autoUpdate.text = "Check for updates on next WBPP run";
+            autoUpdate.toolTip = "Windows only. The saved setting is used by the stable launcher before the next pipeline build. Network checks are cached for six hours.";
+            autoUpdate.checked = config.autoUpdate;
+            let updateSwitches = new HorizontalSizer;
+            updateSwitches.spacing = 12;
+            updateSwitches.add( autoCrop );
+            updateSwitches.add( autoUpdate );
+            updateSwitches.addStretch();
+            page.sizer.add( updateSwitches );
+
             autoReject = new CheckBox( page );
-            autoReject.text = "Reject isolated low-throughput frames";
-            autoReject.toolTip = "Compare matched stars with neighboring exposures. Requires observation timestamps.";
+            autoReject.text = "Reject outlier and trailed frames";
+            autoReject.toolTip = "Reject isolated low-throughput frames using neighboring exposures, and reject frames whose matched stars are clearly more elongated than the group.";
             autoReject.checked = config.autoRejectFrames;
             fieldCorrection = new CheckBox( page );
             fieldCorrection.text = "Refine field geometry";
@@ -78,6 +103,21 @@
             quality.add( fieldCorrection );
             quality.addStretch();
             page.sizer.add( quality );
+
+            noiseNormalized = new CheckBox( page );
+            noiseNormalized.text = "Normalize rejection by frame noise";
+            noiseNormalized.toolTip = "Divide each frame's rejection residual by that frame's measured background noise.";
+            noiseNormalized.checked = config.noiseNormalizedRejection;
+            largeScaleRejection = new CheckBox( page );
+            largeScaleRejection.text = "Reject large-scale linear structures";
+            largeScaleRejection.toolTip = "Detect and subtract faint straight structures after stacking, with single-frame validation when multiple frames are available.";
+            largeScaleRejection.checked = config.largeScaleRejection;
+            let rejectionQuality = new HorizontalSizer;
+            rejectionQuality.spacing = 12;
+            rejectionQuality.add( noiseNormalized );
+            rejectionQuality.add( largeScaleRejection );
+            rejectionQuality.addStretch();
+            page.sizer.add( rejectionQuality );
          }
          page.sizer.addStretch();
          tabs.addPage( page, title );
@@ -112,6 +152,10 @@
          settings.drizzleEnabled = drizzle.checked;
          settings.autoRejectFrames = autoReject.checked;
          settings.fieldCorrection = fieldCorrection.checked;
+         settings.noiseNormalizedRejection = noiseNormalized.checked;
+         settings.largeScaleRejection = largeScaleRejection.checked;
+         settings.autoCrop = autoCrop.checked;
+         settings.autoUpdate = autoUpdate.checked;
          try
          {
             saveSettings( settings );

@@ -80,6 +80,9 @@ impl Display for BackendError {
                 formatter,
                 "{name} length mismatch: expected {expected}, actual {actual}"
             ),
+            Self::InvalidValue { name, value } if value.is_finite() => {
+                write!(formatter, "invalid {name} value: {value}")
+            }
             Self::InvalidValue { name, value } => {
                 write!(formatter, "{name} must be finite; received {value}")
             }
